@@ -67,6 +67,8 @@ herdr-tui --machine workbox workspace create --cwd /path/on/workbox --label proj
 
 [Releases](https://github.com/king0980692/herdr-tui/releases) include macOS and Linux builds for arm64 and x86-64, and an experimental Windows x86-64 archive with its app-local ConPTY runtime. The shell updater supports macOS and Linux. Release automation builds Windows but has no live hc test on that platform. The `herdr-hc-*` asset is a separate local-only viewer build. Choose `herdr-tui-*` for the full multi-machine viewer. Both use the independently installed core.
 
+For scheduled updates across machines, see [Herdr Stack Sync](docs/stack-sync.md).
+
 ## Configuration and troubleshooting
 
 - `~/.local/bin/herdr-tui` is the installed viewer. `~/.local/share/herdr-native/bin/herdr-tui` is the bridge helper. The storage directories keep their original names so existing configuration, layout, bridge sockets and plugins carry forward.

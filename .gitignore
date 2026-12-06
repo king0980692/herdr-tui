@@ -9,6 +9,7 @@ __pycache__/
 .DS_Store
 
 /docs/*
+!/docs/stack-sync.md
 !/docs/next/
 !/docs/next/**
 !/docs/preview/
