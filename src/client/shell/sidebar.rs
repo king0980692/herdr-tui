@@ -676,6 +676,9 @@ pub(in crate::client::shell) fn workspace_rows(
     } else {
         &workspace.label
     };
+    // A grouped child without a custom label already uses the branch as its name.
+    let suppress_git_details =
+        indented && (!workspace.custom_label || workspace.branch.as_deref() == Some(label));
     let token_values = workspace.tokens.iter().cloned().collect::<HashMap<_, _>>();
     crate::ui::sidebar_space_rows(
         config,
@@ -683,9 +686,13 @@ pub(in crate::client::shell) fn workspace_rows(
             workspace: label,
             branch: workspace.branch.as_deref(),
             state_text: status_text(status),
-            ahead_behind: workspace.git_ahead_behind,
+            ahead_behind: if indented {
+                None
+            } else {
+                workspace.git_ahead_behind
+            },
             tokens: &token_values,
-            suppress_git_details: indented,
+            suppress_git_details,
         },
     )
 }

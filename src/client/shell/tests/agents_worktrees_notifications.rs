@@ -120,28 +120,48 @@ fn grouped_worktrees_render_parent_branch_and_indented_child() {
     state.set_snapshot(Box::new(snapshot));
     state.set_pane_surface(surface());
     let frame = state.compose(106, 20).expect("composed frame");
-    let text = frame
-        .cells
-        .chunks(frame.width as usize)
-        .map(|row| {
-            row.iter()
-                .map(|cell| cell.symbol.as_str())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let sidebar_text = |frame: &crate::client::frame_output::ComposedFrame| {
+        frame
+            .cells
+            .chunks(frame.width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text = sidebar_text(&frame);
     assert!(text.contains("main"));
     assert!(text.contains("└─"));
     assert!(text.contains("feature"));
+    assert!(!text.contains("worktree/feature"));
+
+    let mut renamed = (**state.snapshot.as_ref().expect("snapshot")).clone();
+    renamed.revision = 2;
+    renamed.workspaces[0].label = "demo".into();
+    renamed.workspaces[1].label = "demo/cli".into();
+    renamed.workspaces[1].custom_label = true;
+    renamed.workspaces[1].branch = Some("psv/80ee/cli-a1".into());
+    let mut renamed_surface = surface();
+    renamed_surface.projection_revision = 2;
+    state.set_snapshot(Box::new(renamed));
+    state.set_pane_surface(renamed_surface);
+    let text = sidebar_text(&state.compose(106, 20).expect("renamed worktree"));
+    assert!(text
+        .lines()
+        .any(|row| row.contains("└─") && row.contains("demo/cli")));
+    assert!(text.contains("psv/80ee/cli-a1"));
 
     let mut replacement = (**state.snapshot.as_ref().expect("snapshot")).clone();
-    replacement.revision = 2;
+    replacement.revision = 3;
     replacement.focused_workspace_id = Some("ws_2".into());
     replacement.workspaces[0].focused = false;
     replacement.workspaces[1].focused = true;
     replacement.workspaces[1].agent_status = AgentStatus::Blocked;
     let mut replacement_surface = surface();
-    replacement_surface.projection_revision = 2;
+    replacement_surface.projection_revision = 3;
     state.collapsed_groups.insert("repo".into());
     state.set_snapshot(Box::new(replacement));
     state.set_pane_surface(replacement_surface);
