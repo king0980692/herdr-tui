@@ -53,6 +53,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Fetch archived documentation sources
+        if: github.repository != 'herdrdev/herdr'
+        shell: bash
+        run: |
+          mapfile -t refs < <(jq -r '.versions[] | select(.commit) | "refs/tags/\(.tag):refs/tags/\(.tag)"' docs/versions/manifest.json)
+          git fetch --no-tags https://github.com/herdrdev/herdr.git "${refs[@]}" "$(jq -r .commit distribution/preview.json)"
+
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:

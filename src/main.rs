@@ -760,7 +760,7 @@ fn main() -> io::Result<()> {
         println!("Advanced commands:");
         println!(
             "  {:<32} Run as headless server",
-            format_args!("{program} server")
+            format!("{program} server")
         );
         println!();
         println!("Options:");
