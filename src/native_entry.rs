@@ -1,6 +1,7 @@
-//! `herdr-native`: the Native frontend as its own app, beside an installed
+//! `herdr-tui`: the hc-backed frontend as its own app, beside an installed
 //! herdr. Its own app directory keeps its servers, sockets and saved layout
-//! apart from herdr's, so the one binary runs from any terminal.
+//! apart from herdr's. The app directory retains its original name so
+//! existing sessions, sockets and layout are found after upgrading.
 //!
 //! The policy below is compiled into every build so its tests always run; the
 //! `native-entry` feature decides whether the binary applies it.

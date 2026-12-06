@@ -1,6 +1,6 @@
 name: herdr-hc release
 
-# Private-fork release of the `hc-entry` (herdr-hc) and Native (herdr-native)
+# Fork release of the `hc-entry` (herdr-hc) and Native (herdr-tui)
 # builds. A `herdr-hc-*` tag runs the Linux and macOS checks first; only then
 # are the platform binaries (Windows included, untested) built and published
 # as a prerelease of this repository.
@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [hc, native]
+        variant: [hc, tui]
         target:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
@@ -127,12 +127,12 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             platform: macos-aarch64
-          # herdr-hc: this machine's Local core only. herdr-native: the full
+          # herdr-hc: this machine's Local core only. herdr-tui: the full
           # Native frontend as its own app (shared machine catalog, shared
           # herdr.app layout).
           - variant: hc
             features: --features hc-entry
-          - variant: native
+          - variant: tui
             features: --features native-entry
     env:
       NAME: herdr-${{ matrix.variant }}-${{ matrix.platform }}
@@ -194,6 +194,7 @@ jobs:
           fi
           {
             echo "commit=$GITHUB_SHA"
+            echo "commit_time=$(git log -1 --format=%ct)"
             echo "target=${{ matrix.target }}"
             echo "variant=${{ matrix.variant }}"
             echo "features=${{ matrix.features }}"
@@ -220,7 +221,7 @@ jobs:
         include:
           - variant: hc
             features: --features hc-entry
-          - variant: native
+          - variant: tui
             features: --features native-entry
     env:
       NAME: herdr-${{ matrix.variant }}-windows-x86_64
@@ -268,6 +269,7 @@ jobs:
             -StageDir $stage `
             -OutputPath "$env:NAME.zip"
           "commit=$env:GITHUB_SHA" | Out-File -Encoding utf8 "$env:NAME.BUILD_INFO.txt"
+          "commit_time=$(git log -1 --format=%ct)" | Out-File -Encoding utf8 -Append "$env:NAME.BUILD_INFO.txt"
           "target=x86_64-pc-windows-msvc" | Out-File -Encoding utf8 -Append "$env:NAME.BUILD_INFO.txt"
           "variant=${{ matrix.variant }}" | Out-File -Encoding utf8 -Append "$env:NAME.BUILD_INFO.txt"
           "features=${{ matrix.features }}" | Out-File -Encoding utf8 -Append "$env:NAME.BUILD_INFO.txt"
@@ -298,7 +300,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum herdr-hc-* herdr-native-* | grep -v BUILD_INFO > SHA256SUMS
+          sha256sum herdr-hc-* herdr-tui-* | grep -v BUILD_INFO > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish prerelease
@@ -311,7 +313,7 @@ jobs:
 
           - \`herdr-hc-*\` (\`--features hc-entry\`): a Native view of this machine's
             Local hc core only.
-          - \`herdr-native-*\` (\`--features native-entry\`): the full Native frontend
+          - \`herdr-tui-*\` (\`--features native-entry\`): the full Native frontend
             as its own app (own app directory, beside an installed herdr; shared
             machine catalog; Native viewers on one core share herdr.app's
             \`herdr-app\` layout).

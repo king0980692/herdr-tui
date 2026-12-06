@@ -236,11 +236,9 @@ export async function publishVersion(tag) {
 
   const metadata = await snapshotTag(tag, 'docs/next/website/src/content/docs');
 
-  for (const readme of ['README.md', 'README.zh-CN.md']) {
-    const nextReadme = `docs/next/${readme}`;
-    if (gitPathExists(git, tag, nextReadme)) {
-      await writeFile(resolve(repoRoot, readme), git(['show', `${tag}:${nextReadme}`], { binary: true }));
-    }
+  const nextReadme = 'docs/next/README.md';
+  if (gitPathExists(git, tag, nextReadme)) {
+    await writeFile(resolve(repoRoot, 'README.md'), git(['show', `${tag}:${nextReadme}`], { binary: true }));
   }
 
   const entries = new Map(manifest.versions.map((entry) => [entry.version, entry]));

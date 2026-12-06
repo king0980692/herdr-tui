@@ -44,7 +44,8 @@ export function listGitEntries(git, ref, root) {
       const separator = line.indexOf('\t');
       const [mode, type, object] = line.slice(0, separator).split(' ');
       return { mode, type, object, path: line.slice(separator + 1) };
-    });
+    })
+    .filter(({ path }) => !/(?:^|\/)src\/content\/docs\/(?:ja|zh-cn)\//.test(path));
 }
 
 export async function extractGitTree(git, ref, sourceRoot, destinationRoot) {

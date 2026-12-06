@@ -418,14 +418,14 @@ fn plugin_pane_protected_env_key(key: &str) -> bool {
     )
 }
 
-/// Where herdr-native keeps a plugin on a shared machine, and how a plugin
+/// Where herdr-tui keeps a plugin on a shared machine, and how a plugin
 /// pane starts there: from that copy, with that machine's directories and
 /// the bridge socket for this core. A plugin not installed there says so in
 /// its pane instead of failing to start.
 const REMOTE_PLUGIN_LAUNCHER: &str = r#"id=$1; core=$2; shift 2
 root="$HOME/.local/share/herdr-native/plugins/$id"
 if [ ! -d "$root" ]; then
-    printf 'herdr-native: plugin %s is not installed on this machine (%s)\n' "$id" "$root" >&2
+    printf 'herdr-tui: plugin %s is not installed on this machine (%s)\n' "$id" "$root" >&2
     printf 'Press Enter to close.\n' >&2
     read -r _
     exit 127
@@ -433,7 +433,10 @@ fi
 export HERDR_PLUGIN_ROOT="$root"
 export HERDR_PLUGIN_CONFIG_DIR="$HOME/.config/herdr-native/plugins/$id"
 export HERDR_PLUGIN_STATE_DIR="$HOME/.local/state/herdr-native/plugins/$id"
-export HERDR_BIN_PATH="$HOME/.local/share/herdr-native/bin/herdr-native"
+export HERDR_BIN_PATH="$HOME/.local/share/herdr-native/bin/herdr-tui"
+if [ ! -x "$HERDR_BIN_PATH" ]; then
+    export HERDR_BIN_PATH="$HOME/.local/share/herdr-native/bin/herdr-native"
+fi
 export HERDR_SOCKET_PATH="$HOME/.local/state/herdr-native/run/$core.sock"
 mkdir -p "$HERDR_PLUGIN_CONFIG_DIR" "$HERDR_PLUGIN_STATE_DIR"
 cd "$root" && export PWD="$root" && exec "$@""#;
@@ -443,7 +446,7 @@ fn remote_plugin_argv(plugin_id: &str, core: &str, command: &[String]) -> Vec<St
         "sh".to_string(),
         "-c".to_string(),
         REMOTE_PLUGIN_LAUNCHER.to_string(),
-        "herdr-native-plugin".to_string(),
+        "herdr-tui-plugin".to_string(),
         plugin_id.to_string(),
         core.to_string(),
     ];

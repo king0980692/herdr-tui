@@ -6,7 +6,7 @@ python := if os() == "windows" { "python" } else { "python3" }
 # Run tests
 test:
     cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never
-    # The files dock (herdr-native's built-in sidebar) builds only with native-entry.
+    # The files dock (herdr-tui's built-in sidebar) builds only with native-entry.
     cargo nextest run --locked --features native-entry -E 'test(files_dock)' --status-level fail --final-status-level fail --failure-output final --success-output never
     just maintenance-test
     just ui-hot-path-architecture-test
@@ -15,7 +15,7 @@ test:
 
 # Run repository maintenance contract tests
 maintenance-test:
-    {{python}} -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_config_reference_check scripts.test_docs_translation_parity scripts.test_hermes_integration_asset scripts.test_package_windows_conpty scripts.test_preview scripts.test_release scripts.test_unix_installer scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty scripts.test_windows_cross scripts.test_windows_input
+    {{python}} -m unittest scripts.test_agent_detection_manifest_check scripts.test_changelog scripts.test_config_reference_check scripts.test_hermes_integration_asset scripts.test_package_windows_conpty scripts.test_preview scripts.test_release scripts.test_unix_installer scripts.test_vendor_libghostty_vt scripts.test_vendor_portable_pty scripts.test_windows_cross scripts.test_windows_input
     bun test scripts/release-workflows.test.ts
 
 # Local interactive Windows Terminal input qualification (never runs in normal CI).
@@ -154,8 +154,6 @@ release-docs-check:
     node scripts/docs/versions.mjs check
     node scripts/docs/preview.mjs check
     just docs-contract-test
-    @test -f docs/next/README.md
-    @test -f docs/next/README.zh-CN.md
     @if ! diff -u CHANGELOG.md docs/next/CHANGELOG.md; then \
         echo "error: CHANGELOG.md differs from docs/next/CHANGELOG.md; finalize release notes before releasing"; \
         exit 1; \
@@ -167,23 +165,6 @@ release-docs-check:
         fi; \
     done
     @test -d docs/next/website/src/content/docs
-    @for file in docs/next/website/src/content/docs/*.mdx; do \
-        for locale in ja zh-cn; do \
-            translated="docs/next/website/src/content/docs/$locale/$(basename "$file")"; \
-            if [ ! -f "$translated" ]; then \
-                echo "error: $translated is missing; translate next docs before releasing"; \
-                exit 1; \
-            fi; \
-        done; \
-    done
-    @for file in docs/next/website/src/content/docs/ja/*.mdx docs/next/website/src/content/docs/zh-cn/*.mdx; do \
-        staged="docs/next/website/src/content/docs/$(basename "$file")"; \
-        if [ ! -f "$staged" ]; then \
-            echo "error: $file has no matching english doc; remove the stale translation"; \
-            exit 1; \
-        fi; \
-    done
-    python3 scripts/docs_translation_parity.py --docs-root docs/next/website/src/content/docs
 
 # Validate release docs, render scaling, and end-to-end CPU before release preparation
 pre-release-check:

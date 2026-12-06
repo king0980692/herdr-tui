@@ -1,5 +1,5 @@
-//! The files dock's program: herdr-sidebar, built into herdr-native and run
-//! as `herdr-native sidebar …` (feature `files-dock`).
+//! The files dock's program: herdr-sidebar, built into herdr-tui and run
+//! as `herdr-tui sidebar …` (feature `files-dock`).
 
 /// The command that runs the built-in sidebar.
 pub(crate) const COMMAND: &str = "sidebar";
@@ -69,16 +69,16 @@ pub(crate) fn session_terminal_spec() -> Option<crate::app::session_terminal::Se
     })
 }
 
-/// herdr-native on another machine: the build this viewer's bridge
+/// herdr-tui on another machine: the build this viewer's bridge
 /// installed there (the viewer's own release), else one of its own
 /// (`~/.local/bin`, PATH). Its files dock keeps its state there. `$@`: the
 /// sidebar's arguments.
 const REMOTE_SIDEBAR: &str = r#"bin=""
-for candidate in "$HOME/.local/share/herdr-native/bin/herdr-native" "$HOME/.local/bin/herdr-native"; do
+for candidate in "$HOME/.local/share/herdr-native/bin/herdr-tui" "$HOME/.local/bin/herdr-tui" "$HOME/.local/share/herdr-native/bin/herdr-native"; do
     if [ -x "$candidate" ]; then bin=$candidate; break; fi
 done
-[ -n "$bin" ] || bin=$(command -v herdr-native) || {
-    printf 'herdr-native: the files dock needs herdr-native on this machine
+[ -n "$bin" ] || bin=$(command -v herdr-tui) || {
+    printf 'herdr-tui: the files dock needs herdr-tui on this machine
 ' >&2
     exit 127
 }
@@ -93,7 +93,7 @@ pub(crate) fn remote_session_terminal_spec() -> crate::app::session_terminal::Se
             "sh".to_owned(),
             "-c".to_owned(),
             REMOTE_SIDEBAR.to_owned(),
-            "herdr-native-files".to_owned(),
+            "herdr-tui-files".to_owned(),
         ];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
         argv
@@ -154,7 +154,7 @@ mod tests {
         assert!(spec.needs_bridge);
         assert_eq!(&spec.argv[..2], ["sh", "-c"]);
         assert_eq!(spec.argv.last().map(String::as_str), Some("--dock"));
-        assert!(spec.argv[2].contains("$HOME/.local/share/herdr-native/bin/herdr-native"));
+        assert!(spec.argv[2].contains("$HOME/.local/share/herdr-native/bin/herdr-tui"));
         assert!(
             spec.argv[2].contains("HERDR_PLUGIN_STATE_DIR=\"$HOME/.config/herdr-native/files\"")
         );

@@ -203,7 +203,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # resize_pane_right = ""  # optional, e.g. "ctrl+shift+alt+right"
 # toggle_sidebar = "prefix+b"
 # toggle_agent_pin = "prefix+shift+a"  # pin the focused agent to the top of the agents panel
-# toggle_dock = "prefix+f"        # show or hide the files dock (herdr-native)
+# toggle_dock = "prefix+f"        # show or hide the files dock (herdr-tui)
 # focus_dock = "prefix+shift+f"   # keys into the files dock, or back
 
 # Navigate-mode movement. These local shortcuts win while navigate mode is open.
@@ -531,7 +531,7 @@ fn main() -> io::Result<()> {
             std::process::exit(2);
         }
     };
-    // `herdr-native sidebar …`: the built-in sidebar, run as its own program
+    // `herdr-tui sidebar …`: the built-in sidebar, run as its own program
     // (in the files dock, or as a plugin pane), before anything of herdr's.
     #[cfg(feature = "files-dock")]
     if raw_args.get(1).map(String::as_str) == Some(files_dock::COMMAND) {
@@ -616,6 +616,10 @@ fn main() -> io::Result<()> {
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("update") {
+        if native_entry::ENABLED {
+            eprintln!("Run herdr-update to install a Herdr TUI release.");
+            std::process::exit(1);
+        }
         let options = match update::parse_self_update_args(&args[2..]) {
             Ok(options) => options,
             Err(err) if err.starts_with("usage:") => {
@@ -641,33 +645,42 @@ fn main() -> io::Result<()> {
         }
     }
 
+    let program = if native_entry::ENABLED {
+        "herdr-tui"
+    } else {
+        "herdr"
+    };
     if args.iter().any(|a| a == "--help" || a == "-h") {
         platform::begin_cli_output();
-        println!("herdr — terminal workspace manager for AI coding agents");
+        println!("{program} — terminal workspace manager for AI coding agents");
         println!();
-        println!("Usage: herdr [options]");
-        println!("       herdr --session <name> [options]");
-        println!("       herdr --machine <label-or-id> <command>");
-        println!("       herdr --remote <ssh-target> [--session <name>]");
-        println!("       herdr session attach <name>");
-        println!("       herdr completion zsh");
-        println!("       herdr update [--handoff]");
-        println!("       herdr channel set <stable|preview>");
-        println!("       herdr machine <subcommand> ...");
-        println!("       herdr server stop");
-        println!("       herdr server reload-config");
-        println!("       herdr api <subcommand> ...");
-        println!("       herdr completion <shell>");
-        println!("       herdr config <subcommand> ...");
-        println!("       herdr channel <subcommand> ...");
-        println!("       herdr workspace <subcommand> ...");
-        println!("       herdr worktree <subcommand> ...");
-        println!("       herdr tab <subcommand> ...");
-        println!("       herdr notification <subcommand> ...");
-        println!("       herdr agent <subcommand> ...");
-        println!("       herdr pane <subcommand> ...");
-        println!("       herdr session <subcommand> ...");
-        println!("       herdr integration <subcommand> ...");
+        println!("Usage: {program} [options]");
+        println!("       {program} --session <name> [options]");
+        println!("       {program} --machine <label-or-id> <command>");
+        println!("       {program} --remote <ssh-target> [--session <name>]");
+        println!("       {program} session attach <name>");
+        println!("       {program} completion zsh");
+        if native_entry::ENABLED {
+            println!("       herdr-update");
+        } else {
+            println!("       {program} update [--handoff]");
+        }
+        println!("       {program} channel set <stable|preview>");
+        println!("       {program} machine <subcommand> ...");
+        println!("       {program} server stop");
+        println!("       {program} server reload-config");
+        println!("       {program} api <subcommand> ...");
+        println!("       {program} completion <shell>");
+        println!("       {program} config <subcommand> ...");
+        println!("       {program} channel <subcommand> ...");
+        println!("       {program} workspace <subcommand> ...");
+        println!("       {program} worktree <subcommand> ...");
+        println!("       {program} tab <subcommand> ...");
+        println!("       {program} notification <subcommand> ...");
+        println!("       {program} agent <subcommand> ...");
+        println!("       {program} pane <subcommand> ...");
+        println!("       {program} session <subcommand> ...");
+        println!("       {program} integration <subcommand> ...");
         println!();
         println!("Common commands:");
         for (command, description) in [
@@ -676,7 +689,14 @@ fn main() -> io::Result<()> {
                 "herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("herdr update", "Download and install the latest version"),
+            (
+                if native_entry::ENABLED {
+                    "herdr-update"
+                } else {
+                    "herdr update"
+                },
+                "Download and install the latest version",
+            ),
             ("herdr completion zsh", "Generate shell completions for zsh"),
             (
                 "herdr server stop",
@@ -733,11 +753,15 @@ fn main() -> io::Result<()> {
                 "Manage built-in agent integrations",
             ),
         ] {
+            let command = command.replacen("herdr", program, 1);
             println!("  {command:<32} {description}");
         }
         println!();
         println!("Advanced commands:");
-        println!("  {:<32} Run as headless server", "herdr server");
+        println!(
+            "  {:<32} Run as headless server",
+            format_args!("{program} server")
+        );
         println!();
         println!("Options:");
         println!("  --session <name>    Use or create a named persistent session");
@@ -762,7 +786,7 @@ fn main() -> io::Result<()> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         platform::begin_cli_output();
-        println!("herdr {}", crate::build_info::version());
+        println!("{program} {}", crate::build_info::version());
         return Ok(());
     }
 

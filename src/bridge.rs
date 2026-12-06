@@ -1,4 +1,4 @@
-//! The plugin bridge: a program herdr-native started on a remote machine (a
+//! The plugin bridge: a program herdr-tui started on a remote machine (a
 //! plugin pane there, such as herdr-sidebar) calls this presenter's API.
 //!
 //! Remote programs cannot reach this machine, so a relay runs on the remote
@@ -96,7 +96,7 @@ fn frame_line(kind: char, id: u64, body: &[u8], end: &str) -> Vec<u8> {
 
 /// The response the presenter sends for a request it does not run.
 /// The socket a running relay listens on, from its argv
-/// (`herdr-native bridge-relay --socket <path>`).
+/// (`herdr-tui bridge-relay --socket <path>`).
 fn relay_socket(argv: &serde_json::Value) -> Option<String> {
     let argv = argv.as_array()?;
     let at = argv.iter().position(|arg| arg == "--socket")?;
@@ -222,11 +222,11 @@ fn remote_plugin(
     })
 }
 
-/// The sh script that sets a remote machine up: herdr-native's own build
+/// The sh script that sets a remote machine up: herdr-tui's own build
 /// for its architecture from `release` (`(repository, tag)`), then each
 /// plugin's copy and its release binary. Everything is verified against the
 /// release's SHA256SUMS and written under ~/.local/share/herdr-native.
-/// A published build of herdr-native: where it is, its tag, and when its
+/// A published build of herdr-tui: where it is, its tag, and when its
 /// commit was made (seconds), which orders releases (a tag has a date only).
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -245,7 +245,7 @@ fn install_script(release: Option<Release>, plugins: &[RemotePlugin]) -> String 
     let mut script = String::from(
         r#"set -u
 base="$HOME/.local/share/herdr-native"
-fail() { printf 'herdr-native install: %s\n' "$1" >&2; exit 1; }
+fail() { printf 'herdr-tui install: %s\n' "$1" >&2; exit 1; }
 fetch() {
     if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
@@ -281,14 +281,15 @@ case "$have_time" in ''|*[!0-9]*) have_time=0 ;; esac
 if [ "$have" = '{tag}' ]; then
     printf '%s' '{time}' > "$base/bin/.release-time"
 elif [ "$have_time" -gt {time} ]; then
-    printf 'herdr-native install: %s there is newer than {tag}; kept\n' "$have" >&2
+    printf 'herdr-tui install: %s there is newer than {tag}; kept\n' "$have" >&2
     newer=1
 else
     url='https://github.com/{repo}/releases/download/{tag}'
     fetch "$url/SHA256SUMS" "$tmp/sums" || fail "SHA256SUMS of {tag} unavailable"
-    fetch "$url/herdr-native-linux-$arch" "$tmp/herdr-native" || fail "herdr-native-linux-$arch of {tag} unavailable"
-    verified "$tmp/sums" "herdr-native-linux-$arch" "$tmp/herdr-native" || fail "herdr-native-linux-$arch does not match SHA256SUMS"
-    chmod 0755 "$tmp/herdr-native" && mv -f "$tmp/herdr-native" "$base/bin/herdr-native" || fail "could not install herdr-native"
+    fetch "$url/herdr-tui-linux-$arch" "$tmp/herdr-tui" || fail "herdr-tui-linux-$arch of {tag} unavailable"
+    verified "$tmp/sums" "herdr-tui-linux-$arch" "$tmp/herdr-tui" || fail "herdr-tui-linux-$arch does not match SHA256SUMS"
+    chmod 0755 "$tmp/herdr-tui" && mv -f "$tmp/herdr-tui" "$base/bin/herdr-tui" || fail "could not install herdr-tui"
+    ln -sfn herdr-tui "$base/bin/herdr-native" || fail "could not link the legacy helper"
     printf '%s' '{tag}' > "$base/bin/.release"
     printf '%s' '{time}' > "$base/bin/.release-time"
 fi
@@ -345,7 +346,7 @@ fi
             ));
         }
     }
-    script.push_str("printf 'herdr-native install: done\\n'\n");
+    script.push_str("printf 'herdr-tui install: done\\n'\n");
     script.push_str(&format!(
         "[ \"${{newer:-0}}\" = 1 ] && exit {NEWER_THERE}\nexit 0\n"
     ));
@@ -378,7 +379,7 @@ mod relay {
     fn usage() -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "usage: herdr-native bridge-relay --socket <path>",
+            "usage: herdr-tui bridge-relay --socket <path>",
         ))
     }
 
@@ -402,7 +403,7 @@ mod relay {
         Ok(Some(listener))
     }
 
-    /// `herdr-native bridge-relay --socket <path>`, run in a hidden terminal
+    /// `herdr-tui bridge-relay --socket <path>`, run in a hidden terminal
     /// on a remote machine.
     pub(crate) fn run_relay(args: &[String]) -> std::io::Result<()> {
         let [flag, socket] = args else {
@@ -505,10 +506,7 @@ mod relay {
             waiters.remove(&id);
         }
         let body = response.unwrap_or_else(|| {
-            refusal(
-                "unavailable",
-                "herdr-native did not answer through the bridge",
-            )
+            refusal("unavailable", "herdr-tui did not answer through the bridge")
         });
         writer.write_all(&body)?;
         writer.write_all(b"\n")
@@ -556,7 +554,7 @@ mod host {
     fn release() -> Option<Release<'static>> {
         let tag = option_env!("HERDR_RELEASE_TAG").filter(|tag| !tag.is_empty())?;
         Some(Release {
-            repo: option_env!("HERDR_RELEASE_REPO").unwrap_or("king0980692/herdr-native"),
+            repo: option_env!("HERDR_RELEASE_REPO").unwrap_or("king0980692/herdr-tui"),
             tag,
             time: option_env!("HERDR_RELEASE_TIME")
                 .and_then(|time| time.trim().parse().ok())
@@ -689,12 +687,13 @@ mod host {
         Ok(found)
     }
 
-    /// The relay is herdr-native's own build on that machine (installed under
+    /// The relay is herdr-tui's own build on that machine (installed under
     /// ~/.local/share/herdr-native/bin); its socket is the one plugin panes
     /// there are given.
-    const RELAY_LAUNCH: &str = r#"bin="$HOME/.local/share/herdr-native/bin/herdr-native"
+    const RELAY_LAUNCH: &str = r#"bin="$HOME/.local/share/herdr-native/bin/herdr-tui"
+if [ ! -x "$bin" ]; then bin="$HOME/.local/share/herdr-native/bin/herdr-native"; fi
 if [ ! -x "$bin" ]; then
-    printf 'herdr-native: the bridge needs %s on this machine\n' "$bin" >&2
+    printf 'herdr-tui: the bridge helper is unavailable on this machine\n' >&2
     exit 127
 fi
 exec "$bin" bridge-relay --socket "$HOME/.local/state/herdr-native/run/$1.sock""#;
@@ -714,7 +713,7 @@ exec "$bin" bridge-relay --socket "$HOME/.local/state/herdr-native/run/$1.sock""
             .call(
                 "terminal.run",
                 json!({
-                    "argv": ["sh", "-c", RELAY_LAUNCH, "herdr-native-bridge", core],
+                    "argv": ["sh", "-c", RELAY_LAUNCH, "herdr-tui-bridge", core],
                     "size": {"rows": 24, "cols": 200},
                     "no_parent": true, "no_notify": true, "keep": false,
                     "labels": labels,
@@ -727,7 +726,7 @@ exec "$bin" bridge-relay --socket "$HOME/.local/state/herdr-native/run/$1.sock""
             .ok_or_else(|| io::Error::other("hc did not start the bridge relay"))
     }
 
-    /// Sets this machine up (herdr-native's build, plugin copies and their
+    /// Sets this machine up (herdr-tui's build, plugin copies and their
     /// binaries) in a hidden terminal, and waits for it. Failures are logged:
     /// what was already there keeps working.
     async fn install(client: &Client) -> bool {
@@ -784,7 +783,7 @@ exec "$bin" bridge-relay --socket "$HOME/.local/state/herdr-native/run/$1.sock""
         // A newer release is there (another viewer's): it stays, and so does
         // its relay.
         if record["exit_code"] == NEWER_THERE {
-            tracing::info!("the machine has a newer herdr-native release; kept");
+            tracing::info!("the machine has a newer herdr-tui release; kept");
         } else if record["exit_code"] != 0 {
             let output = client
                 .call("terminal.read", json!({"terminal": address}))
@@ -1011,7 +1010,7 @@ mod tests {
             &[plugin],
         );
         assert!(script.contains("https://github.com/owner/repo/releases/download/tag-1"));
-        assert!(script.contains("herdr-native-linux-$arch"));
+        assert!(script.contains("herdr-tui-linux-$arch"));
         assert!(script.contains(r#"archive="https://example.test/v1.2.3/side-$target.tar.gz""#));
         assert!(script.contains(&format!("'{}'", encode(b"exec bin/side\n"))));
         assert!(script.contains(r#"mv -f "$tmp/unpack/bin/side" "$base/plugins/side"/'bin/side'"#));

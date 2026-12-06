@@ -3,7 +3,7 @@ title: Connecting machines
 description: Keep Herdr presentation local while hc owns programs and terminals on saved SSH machines.
 ---
 
-The hc-backed build reads the **shared default hc machine registry**; it does not copy those machines into a second SSH catalog. Switch between their workspaces and Local in one Herdr window. **Herdr renders locally; hc owns the remote programs, terminal state, and reported agent status.** Saved-machine setup does not install, start, replace, or render through remote Herdr.
+The hc-backed build reads the **shared default hc machine registry**; it does not copy those machines into a second SSH catalog. Switch between their workspaces and Local in one Herdr window. **Herdr renders locally; hc owns the remote programs, terminal state, and reported agent status.** Presentation runs on the viewing machine. On a shared Linux source, a tagged viewer can also install a verified `herdr-tui` bridge helper for remote plugins and the files dock.
 
 There are two independent connections: the client connects to a local presentation host, and that host connects to hc over SSH. A working presentation connection does not by itself mean hc is reachable. Unavailable panes keep their saved identity and layout; they do not become replacement shells.
 
@@ -25,18 +25,18 @@ Verify ordinary SSH access first:
 ssh workbox
 ```
 
-`workbox` may be an SSH configuration alias. Targets such as `ssh://you@server:2222` are also accepted. Install a compatible `hc` on the source machine before adding it. Herdr checks the hc API; it does not offer a remote Herdr installer or silently update hc.
+`workbox` may be an SSH configuration alias. Targets such as `ssh://you@server:2222` are also accepted. Install a compatible `hc` on the source machine before adding it. Herdr TUI checks the hc API. Install and update hc separately.
 
 The current source launch path uses a POSIX shell and source-side `/usr/bin/env`. macOS and Linux source paths are covered by native smoke tests; Windows source launch is not yet validated. Authentication and host-key approval remain OpenSSH's responsibility. Load a passphrase-protected key with `ssh-add` before background connections need it.
 
 ## Add a machine
 
 ```bash
-herdr machine add workbox
-herdr machine add workbox --remote-session agents --label "Build machine"
+herdr-tui machine add workbox
+herdr-tui machine add workbox --remote-session agents --label "Build machine"
 # Optional: select a side-by-side hc executable on the source, then use the normal UI.
-herdr machine add workbox --remote-session agents --hc-path /home/user/.local/opt/hc/bin/hc
-herdr
+herdr-tui machine add workbox --remote-session agents --hc-path /home/user/.local/opt/hc/bin/hc
+herdr-tui
 ```
 
 `--remote-session` selects an **hc source session**, not a remote Herdr session. Without it, setup uses `default`; it does not discover remote Herdr sessions. The default label is the host, or `host/session` for a named session. Use `--label` when that name is already taken.
@@ -47,7 +47,7 @@ Setup verifies installed hc over SSH, then saves the profile. It does not create
 
 Each profile has an opaque ID and an isolated local presentation session named `hc-<profile-id>`. Its presentation host can outlive the client. Closing the client detaches; it does not terminate the source programs.
 
-Run `herdr` to open the UI. Enabled machines appear through the existing machine sidebar and connect independently. Selecting another machine does not move or restart programs.
+Run `herdr-tui` to open the UI. Enabled machines appear through the existing machine sidebar and connect independently. Selecting another machine does not move or restart programs.
 
 ## Switch between machines
 
