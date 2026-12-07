@@ -253,6 +253,12 @@ jobs:
           core="target/${{ matrix.target }}/release/herdr-core"
           if [ "$RUNNER_OS" = Linux ]; then
             file "$core" | grep -Eq 'statically linked|static-pie linked'
+          else
+            app="$(dirname "$core")/Herdr Core.app"
+            sh scripts/mac-bundle "$core" "$app"
+            bash scripts/mac-sign "$app"
+            bash scripts/mac-sign "$core"
+            core="$app"
           fi
           sh scripts/package "$core" "$GITHUB_WORKSPACE/herdr-project-core-${{ matrix.platform }}.tar.gz"
 
