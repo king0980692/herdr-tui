@@ -177,6 +177,8 @@ jobs:
           # A release build installs its own Linux build on remote machines
           # from this release (see src/bridge.rs).
           HERDR_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          HERDR_BUILD_CHANNEL: stack
+          HERDR_BUILD_ID: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
           HERDR_RELEASE_REPO: ${{ github.repository }}
         # When its commit was made orders releases on those machines: a viewer
         # never replaces a newer release there with its own.
@@ -251,6 +253,8 @@ jobs:
       - name: Build
         env:
           HERDR_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          HERDR_BUILD_CHANNEL: stack
+          HERDR_BUILD_ID: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
           HERDR_RELEASE_REPO: ${{ github.repository }}
         shell: pwsh
         run: |
@@ -305,7 +309,8 @@ jobs:
         working-directory: dist
         run: |
           cp ../scripts/stack-versions.json ../scripts/stack-sync.py .
-          sha256sum herdr-hc-* herdr-tui-* stack-versions.json stack-sync.py | grep -v BUILD_INFO > SHA256SUMS
+          cp ../scripts/update.sh herdr-update.sh
+          sha256sum herdr-hc-* herdr-tui-* stack-versions.json stack-sync.py herdr-update.sh | grep -v BUILD_INFO > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish prerelease

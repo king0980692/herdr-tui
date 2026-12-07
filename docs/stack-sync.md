@@ -5,8 +5,8 @@
 ## Publish and roll out
 
 1. Review changes on the Herdr TUI source checkout. Put approved agent runtime versions in `scripts/stack-versions.json`.
-2. Push a `herdr-hc-<date>-<short-sha>` release tag. The release workflow builds platform binaries and publishes the version manifest and reconciler with their checksums. An unpublished commit or a local Linux build cannot update Mac viewers.
-3. The user timers check every 30 minutes while the host is running. Runtime upgrades that do not require stopping a process are applied when possible. Herdr presentation server restarts, central Magpie updates, and installs from the full mise tool list are allowed from 04:00 through 04:59 in the host's local time. A sleeping or offline host retries when it is running; it still observes that maintenance window. Running agents are not restarted. New agent sessions load updated extensions and runtime binaries.
+2. Push a `herdr-hc-<date>-<short-sha>` release tag. The release workflow builds platform binaries and publishes the version manifest, reconciler, and installer with their checksums. An unpublished commit or a local Linux build cannot update Mac viewers.
+3. The user timers check every 30 minutes while the host is running. Runtime upgrades that do not require stopping a process are applied when possible. Herdr applies on the next automatic check after publication and restarts its presentation server. There is no maintenance-hour gate for Herdr itself. A sleeping or offline host updates after it resumes and its timer runs. Herdr verifies the platform-specific hashes of both the viewer and bridge helper and confirms that the running server is using the new viewer before reporting success. Central Magpie updates and installs from the full mise tool list still wait for 04:00–04:59 in the host's local time. Running agents are not restarted. New agent sessions load updated extensions and runtime binaries.
 
 `hc` is the terminal owner. The reconciler does not upgrade or restart it. Core upgrades need separate validation against live terminal recovery.
 
@@ -39,6 +39,6 @@ python3 -I ~/.local/bin/herdr-stack-sync --status
 python3 -I ~/.local/bin/herdr-stack-sync --apply
 ```
 
-Supply the same `--gateway` option used during enrollment if you want the gateway checked in a manual pass. `--apply --maintenance` bypasses the time restriction and may briefly disconnect viewers or make the gateway unavailable. Copies replaced by the agent sync are backed up in `~/.local/state/herdr-stack/backups/`.
+Supply the same `--gateway` option used during enrollment if you want the gateway checked in a manual pass. `--apply` may briefly disconnect viewers. Add `--maintenance` only to also allow central Magpie restarts and full mise installs outside the maintenance window. Copies replaced by the agent sync are backed up in `~/.local/state/herdr-stack/backups/`.
 
 Pause the timer with `systemctl --user disable --now herdr-stack-sync.timer` on Linux or `launchctl bootout gui/$(id -u)/local.herdr-stack-sync` on macOS. Pausing the timer does not stop the TUI, hc, Magpie, or its SSH relays.

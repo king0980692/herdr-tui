@@ -20,7 +20,6 @@ import plistlib
 import urllib.request
 if os.name == 'posix':
     import fcntl
-import filecmp
 
 HOME = Path.home()
 BIN = HOME / '.local/bin'
@@ -35,7 +34,7 @@ FILES = {
     'agents/pi/extensions/background-task-ui.ts': '.pi/agent/extensions/background-task-ui.ts',
     'agents/claude/statusline-command.sh': '.claude/statusline-command.sh',
 }
-HERDR_ENV = ('HERDR_ENV', 'HERDR_STATE_DIR', 'HERDR_SOCKET_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_SESSION', 'HERDR_CONFIG_PATH', 'HC_SOCKET', 'HC_SESSION', 'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SCOPE')
+HERDR_ENV = ('HERDR_ENV', 'HERDR_STATE_DIR', 'HERDR_SOCKET_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_SESSION', 'HERDR_CONFIG_PATH', 'HC_SOCKET', 'HC_SESSION', 'HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SCOPE', 'HERDR_HC_SHARED_CORE', 'HERDR_HC_SHARED_REGISTRY_CORE', 'HERDR_HC_SOURCE_PROFILE')
 ENV = {k: v for k, v in os.environ.items() if k not in HERDR_ENV}
 ENV['PATH'] = os.pathsep.join([str(BIN), str(HOME / '.local/share/mise/shims'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin', ENV.get('PATH', '')])
 
@@ -105,26 +104,93 @@ def release_pins(release):
     return data
 
 
-def herdr(apply, maintenance, release):
+def asset_digest(release, name):
+    asset = next((a for a in release['assets'] if a['name'] == name), None)
+    digest = (asset or {}).get('digest') or ''
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise Held(f'no SHA256 digest for {name}')
+    return digest.split(':', 1)[1]
+
+
+def host_asset():
+    os_name = {'Darwin': 'macos', 'Linux': 'linux'}.get(platform.system())
+    arch = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64', 'amd64': 'x86_64'}.get(platform.machine())
+    if os_name is None or arch is None:
+        raise Held('Herdr automatic updates support macOS and Linux on x86-64 or arm64')
+    return f'herdr-tui-{os_name}-{arch}'
+
+
+def verified_binary(path, expected):
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False
+    with path.open('rb') as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest() == expected
+
+
+def healthy_herdr(viewer, release_tag=None):
+    try:
+        status = json.loads(run(viewer, 'status', 'server', '--json', timeout=5))
+        if not status.get('running') or status.get('compatible') is not True or status.get('server_binary_stale') is not False:
+            return False
+        # Older fork releases only advertised the base version. New ones must
+        # also prove which release the running presentation server came from.
+        if release_tag and not (status.get('version') or '').endswith('-stack.' + release_tag):
+            return False
+        snapshot = json.loads(run(viewer, 'workspace', 'list', timeout=5))
+        return snapshot.get('result', {}).get('type') == 'workspace_list'
+    except (Held, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_herdr_installer(release):
+    if not any(a['name'] == 'herdr-update.sh' for a in release['assets']):
+        return  # A bootstrap of an older release can use its existing installer.
+    wanted = asset_digest(release, 'herdr-update.sh')
+    path = BIN / 'herdr-update'
+    if verified_binary(path, wanted):
+        return
+    if path.is_symlink():
+        raise Held('refusing to replace a symlinked Herdr installer')
+    url = f"https://github.com/king0980692/herdr-tui/releases/download/{release['tag_name']}/herdr-update.sh"
+    with urllib.request.urlopen(url, timeout=15) as response:
+        data = response.read(131073)
+    if len(data) > 131072 or hashlib.sha256(data).hexdigest() != wanted:
+        raise Held('Herdr installer checksum failed')
+    if path.is_file():
+        publish(STATE / 'backups/herdr-update.previous', path.read_bytes(), 0o700)
+    publish(path, data, 0o755)
+
+
+def herdr(apply, release):
     target = release['tag_name']
-    marker = HOME / '.local/share/herdr-native/bin/.release'
-    current = marker.read_text().strip() if marker.is_file() else ''
+    expected = asset_digest(release, host_asset())
+    required_server_tag = target if any(a['name'] == 'herdr-update.sh' for a in release['assets']) else None
+    base = HOME / '.local/share/herdr-native/bin'
+    # The bridge owns .release; it can change without installing or restarting the viewer.
     viewer = BIN / 'herdr-tui'
-    helper = marker.parent / 'herdr-tui'
-    if current == target and viewer.is_file() and helper.is_file() and filecmp.cmp(viewer, helper, shallow=False):
-        return current
+    helper = base / 'herdr-tui'
+    marker = base / '.viewer-release'
+    current = marker.read_text().strip() if marker.is_file() else ''
     if current.split('-')[2:3] > target.split('-')[2:3]:
         raise Held(f'will not automatically downgrade {current} to {target}')
-    if not maintenance or not apply:
-        return f'pending {target}; presentation restart in maintenance window'
-    run(BIN / 'herdr-update', '--tag', target, timeout=180)
+    matches = verified_binary(viewer, expected) and verified_binary(helper, expected)
+    if matches and healthy_herdr(viewer, required_server_tag):
+        if apply and current != target:
+            publish(marker, (target + '\n').encode())
+        return target
+    if not apply:
+        return f'pending {target}; run with --apply'
+    ensure_herdr_installer(release)
+    run(BIN / 'herdr-update', '--tag', target, timeout=240)
+    if not verified_binary(viewer, expected) or not verified_binary(helper, expected):
+        raise Held(f'{target} installed but the viewer or helper checksum does not match')
     for _ in range(15):
-        try:
-            snapshot = json.loads(run(BIN / 'herdr-tui', 'workspace', 'list', timeout=5))
-            if snapshot.get('result', {}).get('type') == 'workspace_list':
-                return f'updated {target}'
-        except (Held, subprocess.TimeoutExpired):
-            pass
+        if healthy_herdr(viewer, required_server_tag):
+            publish(marker, (target + '\n').encode())
+            return f'updated {target}'
         time.sleep(1)
     raise Held(f'{target} installed; presentation server did not pass the health check')
 
@@ -418,8 +484,8 @@ def updater(release, apply):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--apply', action='store_true', help='make non-disruptive changes')
-    parser.add_argument('--maintenance', action='store_true', help='allow restarting the viewer/gateway now (requires --apply)')
+    parser.add_argument('--apply', action='store_true', help='apply updates, including Herdr presentation server restarts')
+    parser.add_argument('--maintenance', action='store_true', help='also allow central Magpie and full mise maintenance now (requires --apply)')
     parser.add_argument('--install-timer', action='store_true', help='register this installed script as a per-user scheduled service')
     parser.add_argument('--status', action='store_true', help='print the last saved result')
     parser.add_argument('--bootstrap-pi-bolt', action='store_true', help='install Pi-Bolt if missing on this host')
@@ -462,7 +528,7 @@ def main():
         def herdr_action():
             if release_error is not None:
                 raise Held(release_error)
-            return herdr(args.apply, maintenance, release)
+            return herdr(args.apply, release)
 
         def extension_action():
             if result['components']['dotfiles']['state'] != 'ok':

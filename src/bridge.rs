@@ -265,10 +265,14 @@ case "$(uname -m)" in
     aarch64|arm64) arch=aarch64 ;;
     *) fail "no build for $(uname -m)" ;;
 esac
-target="$arch-unknown-linux-musl"
-tmp=$(mktemp -d) || fail "no temporary directory"
+case "$(uname -s)" in
+    Linux) platform=linux; target="$arch-unknown-linux-musl" ;;
+    Darwin) platform=macos; target="$arch-apple-darwin" ;;
+    *) fail "no bridge build for $(uname -s)" ;;
+esac
+mkdir -p "$base/bin" "$base/plugins" || fail "could not create install directories"
+tmp=$(mktemp -d "$base/bin/.herdr-install.XXXXXXXX") || fail "no temporary directory"
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$base/bin" "$base/plugins"
 "#,
     );
     if let Some(Release { repo, tag, time }) = release {
@@ -278,18 +282,28 @@ mkdir -p "$base/bin" "$base/plugins"
             r#"have=$(cat "$base/bin/.release" 2>/dev/null)
 have_time=$(cat "$base/bin/.release-time" 2>/dev/null)
 case "$have_time" in ''|*[!0-9]*) have_time=0 ;; esac
-if [ "$have" = '{tag}' ]; then
+asset="herdr-tui-$platform-$arch"
+helper="$base/bin/herdr-tui"
+saved_tag= saved_asset= saved_sha=
+if [ -r "$base/bin/.verified-asset" ]; then
+    IFS=' ' read -r saved_tag saved_asset saved_sha < "$base/bin/.verified-asset" || :
+fi
+if [ "$have" = '{tag}' ] && [ "$saved_tag" = '{tag}' ] && [ "$saved_asset" = "$asset" ] &&
+   [ -n "$saved_sha" ] && [ -x "$helper" ] && [ "$(sha "$helper")" = "$saved_sha" ]; then
     printf '%s' '{time}' > "$base/bin/.release-time"
-elif [ "$have_time" -gt {time} ]; then
+elif [ "$have" != '{tag}' ] && [ "$have_time" -gt {time} ]; then
     printf 'herdr-tui install: %s there is newer than {tag}; kept\n' "$have" >&2
     newer=1
 else
     url='https://github.com/{repo}/releases/download/{tag}'
     fetch "$url/SHA256SUMS" "$tmp/sums" || fail "SHA256SUMS of {tag} unavailable"
-    fetch "$url/herdr-tui-linux-$arch" "$tmp/herdr-tui" || fail "herdr-tui-linux-$arch of {tag} unavailable"
-    verified "$tmp/sums" "herdr-tui-linux-$arch" "$tmp/herdr-tui" || fail "herdr-tui-linux-$arch does not match SHA256SUMS"
-    chmod 0755 "$tmp/herdr-tui" && mv -f "$tmp/herdr-tui" "$base/bin/herdr-tui" || fail "could not install herdr-tui"
+    fetch "$url/$asset" "$tmp/herdr-tui" || fail "$asset of {tag} unavailable"
+    verified "$tmp/sums" "$asset" "$tmp/herdr-tui" || fail "$asset does not match SHA256SUMS"
+    actual=$(sha "$tmp/herdr-tui")
+    chmod 0755 "$tmp/herdr-tui" && mv -f "$tmp/herdr-tui" "$helper" || fail "could not install herdr-tui"
     ln -sfn herdr-tui "$base/bin/herdr-native" || fail "could not link the legacy helper"
+    printf '%s %s %s\n' '{tag}' "$asset" "$actual" > "$tmp/verified-asset" &&
+        mv -f "$tmp/verified-asset" "$base/bin/.verified-asset" || fail "could not record the verified asset"
     printf '%s' '{tag}' > "$base/bin/.release"
     printf '%s' '{time}' > "$base/bin/.release-time"
 fi
@@ -870,6 +884,10 @@ mod tests {
                 &[],
             )
             .replace(
+                "set -u\n",
+                "set -u\nuname() { case $1 in -s) echo Darwin ;; -m) echo arm64 ;; esac; }\n",
+            )
+            .replace(
                 "fetch() {",
                 "fetch() { echo FETCHED >&2; return 1; }\nunused() {",
             );
@@ -893,13 +911,26 @@ mod tests {
             ("r3".into(), "300".into())
         );
 
-        // The same release (put there by a viewer that kept no time): not
-        // fetched again; its time is noted.
+        // A legacy tag alone is not evidence of a platform-compatible helper.
         std::fs::write(bin.join(".release"), "r2").unwrap();
         std::fs::remove_file(bin.join(".release-time")).unwrap();
         let out = run("r2", 200);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("FETCHED"));
+
+        // The same release with a valid platform/checksum record is not fetched.
+        use std::os::unix::fs::PermissionsExt;
+        let helper = bin.join("herdr-tui");
+        std::fs::write(&helper, b"").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join(".verified-asset"),
+            "r2 herdr-tui-macos-aarch64 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n").unwrap();
+        let out = run("r2", 200);
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(read(".release-time"), "200");
+        std::fs::write(&helper, "wrong binary").unwrap();
+        let out = run("r2", 200);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("FETCHED"));
 
         // An older one: replaced (here the download is what fails).
         std::fs::write(bin.join(".release"), "r1").unwrap();
@@ -907,6 +938,47 @@ mod tests {
         let out = run("r2", 200);
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains("FETCHED"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_installs_the_release_for_the_remote_os_not_just_its_architecture() {
+        let home =
+            std::env::temp_dir().join(format!("herdr-bridge-platform-{}", std::process::id()));
+        let bin = home.join(".local/share/herdr-native/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = install_script(Some(Release { repo: "owner/repo", tag: "r1", time: 100 }), &[])
+            .replace("set -u\n", "set -u\nuname() { case $1 in -s) printf '%s\\n' \"$TEST_OS\" ;; -m) echo arm64 ;; esac; }\n")
+            .replace("fetch() {", r#"fetch() {
+    case "$1" in
+        */SHA256SUMS) printf 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  %s\n' "$TEST_ASSET" > "$2" ;;
+        */"$TEST_ASSET") : > "$2" ;;
+        *) echo "unexpected download: $1" >&2; return 1 ;;
+    esac
+}
+unused() {"#);
+        for (os, asset) in [
+            ("Darwin", "herdr-tui-macos-aarch64"),
+            ("Linux", "herdr-tui-linux-aarch64"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("HOME", &home)
+                .env("TEST_OS", os)
+                .env("TEST_ASSET", asset)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{os}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(std::fs::read_to_string(bin.join(".verified-asset"))
+                .unwrap()
+                .starts_with(&format!("r1 {asset} ")));
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1010,7 +1082,7 @@ mod tests {
             &[plugin],
         );
         assert!(script.contains("https://github.com/owner/repo/releases/download/tag-1"));
-        assert!(script.contains("herdr-tui-linux-$arch"));
+        assert!(script.contains(r#"asset="herdr-tui-$platform-$arch""#));
         assert!(script.contains(r#"archive="https://example.test/v1.2.3/side-$target.tar.gz""#));
         assert!(script.contains(&format!("'{}'", encode(b"exec bin/side\n"))));
         assert!(script.contains(r#"mv -f "$tmp/unpack/bin/side" "$base/plugins/side"/'bin/side'"#));

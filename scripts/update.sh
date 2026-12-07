@@ -42,7 +42,8 @@ die() { printf 'herdr-update: %s\n' "$*" >&2; exit 1; }
 app() {
     exec env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_STATE_DIR \
         -u HERDR_SESSION -u HERDR_PANE_ID -u HERDR_WORKSPACE_ID -u HERDR_TAB_ID \
-        -u HERDR_ENV -u HC_TERMINAL_SOCKET -u HC_TERMINAL_ID -u HC_SCOPE "$@"
+        -u HERDR_ENV -u HC_TERMINAL_SOCKET -u HC_TERMINAL_ID -u HC_SCOPE \
+        -u HERDR_HC_SHARED_CORE -u HERDR_HC_SHARED_REGISTRY_CORE -u HERDR_HC_SOURCE_PROFILE "$@"
 }
 
 case "$(uname -s)" in
@@ -122,6 +123,8 @@ fi
 if [ "$(readlink "$bin/herdr" 2>/dev/null || true)" = herdr-native ]; then
     ln -sfn herdr-tui "$bin/herdr"
 fi
+printf '%s %s %s\n' "$TAG" "$asset" "$actual" > "$tmp/verified-asset"
+mv -f "$tmp/verified-asset" "$base/.verified-asset"
 printf '%s' "$TAG" > "$base/.release"
 if curl -fsSL -o "$tmp/build-info" "$url/$asset.BUILD_INFO.txt" 2>/dev/null; then
     release_time=$(sed -n 's/^commit_time=\([0-9][0-9]*\)$/\1/p' "$tmp/build-info" | head -n 1)
@@ -151,5 +154,13 @@ sessions=$(app "$viewer" session list)
 printf '%s\n' "$sessions" | awk '$2 == "running" { print $1 }' | while IFS= read -r name; do
     (app "$viewer" session stop "$name") >/dev/null
 done
-(app nohup "$viewer" server) </dev/null >/dev/null 2>&1 &
+# Keep the presentation server outside the finishing one-shot service's
+# process group. nohup alone only ignores SIGHUP, not launchd cleanup.
+if command -v python3 >/dev/null 2>&1; then
+    (app python3 -I -c 'import subprocess, sys
+subprocess.Popen([sys.argv[1], "server"], start_new_session=True,
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)' "$viewer")
+else
+    (app nohup "$viewer" server) </dev/null >/dev/null 2>&1 &
+fi
 say 'restarted the local server; relaunch herdr-tui'
