@@ -46,8 +46,11 @@ pub(crate) fn print_saved_ssh_error_hint(err: &std::io::Error, target: &str) {
         eprintln!(
             "hint: saved machines use strict host-key checking; add the host key to the configured known_hosts file, then retry."
         );
-    } else if err.kind() == std::io::ErrorKind::UnexpectedEof {
-        // hc streams SSH diagnostics directly; an early hello EOF has no captured stderr.
+    } else if matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+    ) {
+        // hc streams SSH diagnostics directly when the transport closes during hello.
         eprintln!("hint: saved machines use strict host-key checking; check the SSH diagnostics above and verify access with `{}` before retrying.", ssh_check_command(target));
     } else {
         print_remote_error_hint(err, target);
