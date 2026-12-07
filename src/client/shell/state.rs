@@ -121,6 +121,11 @@ pub(super) struct ShellHitMap {
     pub(super) project_body: Rect,
     pub(super) project_max_scroll: usize,
     pub(super) project_folds: Vec<(Rect, project_sidebar::Fold)>,
+    pub(super) project_workers: Vec<(
+        Rect,
+        ClientEndpointId,
+        crate::api::schema::TerminalExecution,
+    )>,
     pub(super) notification_toast: Rect,
     pub(super) global_menu_rows: Vec<(Rect, usize)>,
     pub(super) context_menu_rows: Vec<(Rect, usize)>,

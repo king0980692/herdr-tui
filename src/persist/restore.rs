@@ -565,19 +565,31 @@ fn restore_tab(
                 .is_some_and(crate::terminal::TerminalFactory::is_hc)
         {
             // Dispatch before local cwd checks, history replay, agent resume, or PTY imports.
+            let viewer = binding
+                .and_then(|raw| raw.get("viewer_execution"))
+                .map(|value| {
+                    serde_json::from_value::<crate::api::schema::TerminalExecution>(value.clone())
+                        .map_err(std::io::Error::other)
+                })
+                .transpose();
             let result = (|| {
+                let execution = viewer.as_ref().map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+                })?;
                 let raw =
                     binding.ok_or_else(|| {
                         std::io::Error::new(std::io::ErrorKind::NotConnected,
                     "Legacy pane has no hc binding; its program was not restarted or imported")
                     })?;
-                let binding: crate::hc::state::TerminalBinding =
-                    serde_json::from_value(raw.clone()).map_err(|error| {
+                let binding = match execution {
+                    Some(execution) => execution.binding(),
+                    None => serde_json::from_value(raw.clone()).map_err(|error| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!("invalid hc binding: {error}"),
                         )
-                    })?;
+                    })?,
+                };
                 binding.validate()?;
                 let factory = runtime_context.factory.ok_or_else(|| {
                     std::io::Error::new(
@@ -596,11 +608,24 @@ fn restore_tab(
                     runtime_context.events.clone(),
                     runtime_context.render_notify.clone(),
                     runtime_context.render_dirty.clone(),
+                    execution.as_ref(),
                 )
             })();
             let mut terminal =
-                unavailable_restored_terminal(saved_pane, cwd, "hc attachment pending".into())
-                    .with_hc_binding(binding.cloned());
+                unavailable_restored_terminal(saved_pane, cwd, "hc attachment pending".into());
+            match viewer {
+                Ok(Some(execution)) => {
+                    terminal =
+                        terminal.with_hc_binding(Some(serde_json::json!(execution.binding())));
+                    terminal.hc_viewer_execution = Some(execution);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    terminal = terminal.with_hc_binding(binding.map(
+                        |raw| serde_json::json!({"viewer_execution": raw["viewer_execution"]}),
+                    ));
+                }
+            }
             match result {
                 Ok(runtime) if !has_import => {
                     terminal = terminal.with_runtime(&runtime);

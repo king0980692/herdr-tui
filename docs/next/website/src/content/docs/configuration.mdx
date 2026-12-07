@@ -502,7 +502,7 @@ projectId = "example-project"
 
 Set `executable` and `config` to absolute paths on the Supervisor host. The executable must support `project-view --config FILE` and have Node available to the non-interactive SSH session. Use the same `authorityId`, `epoch` and `projectId` in the adapter's registered JSON config. The client uses your local SSH configuration and requires an already trusted host key and working non-interactive authentication.
 
-Herdr polls about every 15 seconds. When a read fails, Herdr shows `Stale` with the last displayed snapshot's source timestamp and keeps the snapshot in memory for up to 24 hours. Removing or changing the registration clears that cache when the client next checks the file. Task and Worker statuses come from the Supervisor's records. A Worker attempt marked unverified has no verified pane target.
+Herdr polls about every 15 seconds, or every two seconds when a Worker has a verified live execution. When a read fails, Herdr shows `Stale` with the last displayed snapshot's source timestamp and keeps the snapshot in memory for up to 24 hours. Removing or changing the registration clears that cache when the client next checks the file. The Supervisor records task and attempt history. For new attempts on a compatible hc owner, Projects also shows the current hc status. Click a verified live Worker to focus its existing direct Herdr pane. Herdr checks the execution again before focusing it. Historical, stale and unverified rows remain readable.
 
 ## Notifications
 

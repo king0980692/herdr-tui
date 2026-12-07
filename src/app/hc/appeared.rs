@@ -173,6 +173,7 @@ impl App {
                 appearance,
                 &binding,
                 &self.terminal_factory,
+                None,
             ) {
                 Ok((tab_idx, terminal, runtime)) => {
                     self.terminal_runtimes.insert(terminal.id.clone(), runtime);

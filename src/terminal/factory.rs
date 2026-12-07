@@ -4,6 +4,7 @@ use super::{
     TerminalRuntime,
 };
 use crate::{
+    api::schema::TerminalExecution,
     events::AppEvent,
     hc::{source::Source, state::TerminalBinding, Client},
     layout::PaneId,
@@ -12,7 +13,66 @@ use crate::{
     terminal_theme::{HostAppearance, TerminalTheme},
 };
 use serde_json::{json, Value};
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
+
+const EXECUTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn check_execution(client: &Client, execution: &TerminalExecution) -> io::Result<()> {
+    let result = client
+        .call(
+            "terminal.identity",
+            json!({"terminal": execution.terminal_address}),
+        )
+        .await?;
+    if result["state"] == "live"
+        && [
+            ("owner_core_id", &execution.owner_core_id),
+            ("terminal_address", &execution.terminal_address),
+            ("holder_instance", &execution.holder_instance),
+            ("program_instance", &execution.program_instance),
+        ]
+        .into_iter()
+        .all(|(field, expected)| !expected.trim().is_empty() && result[field] == *expected)
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "hc execution is no longer live at this binding",
+        ))
+    }
+}
+
+fn require_execution_attachment(
+    runtime: &TerminalRuntime,
+    client: &Client,
+    binding: &TerminalBinding,
+) -> io::Result<()> {
+    if runtime.hc_matches_source(client, binding) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the direct pane's hc attachment changed",
+        ))
+    }
+}
+
+pub(crate) async fn attach_verified_execution(
+    client: &Client,
+    execution: &TerminalExecution,
+    attach: impl std::future::Future<Output = io::Result<TerminalRuntime>>,
+) -> io::Result<TerminalRuntime> {
+    tokio::time::timeout(EXECUTION_TIMEOUT, async {
+        check_execution(client, execution).await?;
+        let mut runtime = attach.await?;
+        check_execution(client, execution).await?;
+        require_execution_attachment(&runtime, client, &execution.binding())?;
+        runtime.mark_hc_viewer_only();
+        Ok(runtime)
+    })
+    .await?
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum TerminalCommand<'a> {
@@ -744,7 +804,7 @@ impl TerminalFactory {
                     .unwrap_or_else(|| "hc source unavailable".into()),
             )
         })?;
-        if client.hello.core.id != binding.core_id {
+        if source.retired || client.hello.core.id != binding.core_id {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "hc core identity changed; binding was retained",
@@ -752,6 +812,42 @@ impl TerminalFactory {
         }
         Ok((source.generation, client, host.executor.clone()))
     }
+    pub(crate) fn verify_execution(
+        &self,
+        binding: &TerminalBinding,
+        execution: &TerminalExecution,
+        runtime: &TerminalRuntime,
+    ) -> io::Result<()> {
+        let (generation, client, _) = self.attach_source(binding)?;
+        require_execution_attachment(runtime, &client, binding)?;
+        let Self::Hc(host) = self else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "hc source unavailable",
+            ));
+        };
+        host.block_on(async {
+            tokio::time::timeout(EXECUTION_TIMEOUT, check_execution(&client, execution)).await??;
+            Ok(())
+        })?;
+        self.verify_execution_source(binding, generation)?;
+        require_execution_attachment(runtime, &client, binding)
+    }
+
+    fn verify_execution_source(
+        &self,
+        binding: &TerminalBinding,
+        generation: u64,
+    ) -> io::Result<()> {
+        if self.attach_source(binding)?.0 != generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "hc source changed while checking execution",
+            ));
+        }
+        Ok(())
+    }
+
     // Creation shares existing geometry, launch policy and presentation hooks.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
@@ -887,19 +983,20 @@ impl TerminalFactory {
         events: tokio::sync::mpsc::Sender<AppEvent>,
         notify: Arc<tokio::sync::Notify>,
         dirty: Arc<RenderSignal>,
+        execution: Option<&TerminalExecution>,
     ) -> io::Result<TerminalRuntime> {
-        let (_, client, _) = self.attach_source(binding)?;
+        let (generation, client, _) = self.attach_source(binding)?;
         let Self::Hc(host) = self else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "hc source unavailable",
             ));
         };
-        host.block_on(TerminalRuntime::attach_hc(
+        let attach = TerminalRuntime::attach_hc(
             pane,
             rows,
             cols,
-            client,
+            client.clone(),
             &binding.address,
             crate::pane::REATTACH_HISTORY_LINES,
             scrollback,
@@ -908,8 +1005,15 @@ impl TerminalFactory {
             events,
             notify,
             dirty,
-            true,
-        ))
+            execution.is_none(),
+        );
+        let Some(execution) = execution else {
+            return host.block_on(attach);
+        };
+        let runtime = host.block_on(attach_verified_execution(&client, execution, attach))?;
+        self.verify_execution_source(binding, generation)?;
+        runtime.hc_commit_events(true);
+        Ok(runtime)
     }
     pub(crate) fn terminate(
         &self,

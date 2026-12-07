@@ -52,12 +52,24 @@ impl TerminalRuntime {
         .map(Self)
     }
 
+    pub(crate) fn mark_hc_viewer_only(&mut self) {
+        self.0.mark_hc_viewer_only();
+    }
+
     pub(crate) fn hc_commit_events(&self, enabled: bool) {
         self.0.hc_commit_events(enabled);
     }
 
     pub(crate) fn hc_executor(&self) -> Option<tokio::runtime::Handle> {
         self.0.hc_executor()
+    }
+
+    pub(crate) fn hc_matches_source(
+        &self,
+        client: &crate::hc::Client,
+        binding: &crate::hc::state::TerminalBinding,
+    ) -> bool {
+        self.0.hc_matches_source(client, binding)
     }
 
     pub(crate) fn hc_snapshot(&self) -> Option<crate::hc::state::RuntimeSnapshot> {

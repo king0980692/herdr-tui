@@ -313,6 +313,9 @@ impl ClientShellState {
                 ClientEndpointFocusTarget::Tab(tab_id) => {
                     crate::api::schema::Method::TabFocus(crate::api::schema::TabTarget { tab_id })
                 }
+                ClientEndpointFocusTarget::Execution(execution) => {
+                    crate::api::schema::Method::PaneFocusExecution(execution)
+                }
                 ClientEndpointFocusTarget::Pane(pane_id) => {
                     crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {
                         pane_id,

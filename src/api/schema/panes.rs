@@ -47,6 +47,29 @@ crate::cli::projection::cli_params! {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TerminalExecution {
+    pub owner_core_id: String,
+    pub terminal_address: String,
+    pub holder_instance: String,
+    pub program_instance: String,
+}
+
+impl TerminalExecution {
+    pub(crate) fn binding(&self) -> crate::hc::state::TerminalBinding {
+        crate::hc::state::TerminalBinding {
+            core_id: self.owner_core_id.clone(),
+            address: self.terminal_address.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PanePresentExecutionParams {
+    pub workspace_id: String,
+    pub execution: TerminalExecution,
+}
+
 /// Pins a pane's agent to the top of agent lists, or unpins it. On an hc
 /// pane the pin is hc's own (`herdr.pinned`), shown by every Herdr app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

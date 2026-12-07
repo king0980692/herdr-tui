@@ -175,6 +175,18 @@ On macOS, `pane.send_input` (used by `pane run`) and `agent.start` check the ter
 Herdr returns that pane. When it is omitted, Herdr returns the active focused
 pane.
 
+`pane.focus_execution` accepts the hc `owner_core_id`, `terminal_address`,
+`holder_instance`, and `program_instance` as `params`. It verifies the live
+execution on the owning Core before focusing its unique, directly attached pane.
+The server advertises this method to endpoint clients. The source Core must
+advertise `terminal.identity`.
+
+`pane.present_execution` accepts `workspace_id` and an `execution` object with
+those same four fields. It attaches an existing live execution as a viewer in
+that workspace and returns `PaneInfo`. Repeating the request reuses that viewer.
+An ambiguous binding or a conflicting placement returns an error. The method
+is available through the operator API and CLI.
+
 `pane.input.set` sets `right_click` to `herdr` or `pane` for one pane. `herdr`
 is the default. `pane` forwards unmodified right-click hold and drag gestures
 when the application requests terminal mouse reporting; otherwise Herdr falls

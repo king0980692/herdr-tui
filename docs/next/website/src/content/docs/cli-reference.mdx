@@ -218,6 +218,7 @@ herdr pane process-info [--pane ID|--current]
 herdr pane neighbor --direction left|right|up|down [--pane ID|--current]
 herdr pane edges [--pane ID|--current]
 herdr pane focus --direction left|right|up|down [--pane ID|--current]
+herdr pane present-execution <workspace_id> --owner-core-id <id> --terminal-address <address> --holder-instance <id> --program-instance <id>
 herdr pane resize --direction left|right|up|down [--amount FLOAT] [--pane ID|--current]
 herdr pane zoom [<pane_id>|--pane ID|--current] [--toggle|--on|--off]
 herdr pane rename <pane_id> <label>|--clear
@@ -239,6 +240,12 @@ an explicit pane id or `--pane ID` splits that pane. An omitted target splits
 the calling pane when `HERDR_PANE_ID` is available, otherwise the focused pane.
 `--current` requires a calling pane and errors when `HERDR_PANE_ID` is unavailable.
 The split response exposes the new pane ID as `.result.pane.pane_id`.
+
+`pane present-execution` attaches a viewer tab for a live hc execution in an
+existing workspace and returns its pane as `.result.pane`. Calling it again
+with the same workspace and execution returns the existing viewer. Closing
+that pane, its tab, or its workspace detaches the viewer and leaves the hc
+program running.
 
 `pane input --right-click pane` forwards unmodified right-click gestures to a
 mouse-reporting pane application. `herdr` restores the default pane menu.

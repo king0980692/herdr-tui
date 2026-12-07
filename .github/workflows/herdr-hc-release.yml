@@ -22,6 +22,8 @@ env:
   GGT_REPO: king0980692/git-graph-tui
   GGT_REV: 1ca1eac8bd4ef970dbf876361d17a694b2bc9b36
   GGT_RUST_TOOLCHAIN: 1.100.1
+  PROJECT_HC_BASE: d21484342a1431b018f41e753b328ad049983649 # hc 0.1.23
+  PROJECT_SUPERVISOR_REF: 16fb41ba58e7f4d9d6b493485d0105dfef899bd6
 
 concurrency:
   group: herdr-hc-release-${{ github.ref }}
@@ -75,17 +77,46 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           repository: herdrdev/herdr-core
-          ref: d21484342a1431b018f41e753b328ad049983649 # hc 0.1.23
+          ref: ${{ env.PROJECT_HC_BASE }}
           path: .local/hc-test-source
           submodules: true
           persist-credentials: false
 
       - name: Build isolated-test hc executable
         run: |
+          git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
           cargo build --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core
           mkdir -p "$RUNNER_TEMP/herdr-hc-test-bin"
           ln -s "$GITHUB_WORKSPACE/.local/hc-test-source/target/debug/herdr-core" "$RUNNER_TEMP/herdr-hc-test-bin/hc"
           echo "$RUNNER_TEMP/herdr-hc-test-bin" >> "$GITHUB_PATH"
+
+      - name: Test hc execution identity
+        run: cargo test --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core --test m0 --test m1 --test keep --test machines --test reconnect --test compat
+
+      - name: Checkout pinned Project Supervisor
+        if: runner.os == 'Linux'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: king0980692/goal-driven-agent
+          ref: ${{ env.PROJECT_SUPERVISOR_REF }}
+          path: .local/project-supervisor
+          persist-credentials: false
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Test the Project Supervisor with the pinned hc
+        if: runner.os == 'Linux'
+        working-directory: .local/project-supervisor
+        run: |
+          root=$(mktemp -d)
+          export XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/run"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          trap 'hc server stop --json' EXIT
+          npm test
 
       - name: Lint
         run: just lint
@@ -188,7 +219,8 @@ jobs:
         # When its commit was made orders releases on those machines: a viewer
         # never replaces a newer release there with its own.
         run: |
-          export HERDR_RELEASE_TIME="$(git log -1 --format=%ct)"
+          HERDR_RELEASE_TIME="$(git log -1 --format=%ct)"
+          export HERDR_RELEASE_TIME
           cargo build --release --locked ${{ matrix.features }} --target ${{ matrix.target }}
 
       - name: Package
@@ -207,6 +239,28 @@ jobs:
             echo "features=${{ matrix.features }}"
           } >> "$NAME.BUILD_INFO.txt"
 
+      - name: Checkout companion hc runtime
+        if: matrix.variant == 'tui'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: herdrdev/herdr-core
+          ref: ${{ env.PROJECT_HC_BASE }}
+          path: .local/hc-release-source
+          submodules: true
+          persist-credentials: false
+
+      - name: Build and package companion hc runtime
+        if: matrix.variant == 'tui'
+        working-directory: .local/hc-release-source
+        run: |
+          git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
+          cargo build --release --locked -p herdr-core --target ${{ matrix.target }}
+          core="target/${{ matrix.target }}/release/herdr-core"
+          if [ "$RUNNER_OS" = Linux ]; then
+            file "$core" | grep -Eq 'statically linked|static-pie linked'
+          fi
+          sh scripts/package "$core" "$GITHUB_WORKSPACE/herdr-project-core-${{ matrix.platform }}.tar.gz"
+
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -214,6 +268,15 @@ jobs:
           path: |
             ${{ env.NAME }}
             ${{ env.NAME }}.BUILD_INFO.txt
+          retention-days: 14
+
+      - name: Upload companion hc runtime
+        if: matrix.variant == 'tui'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: herdr-project-core-${{ matrix.platform }}
+          path: herdr-project-core-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
           retention-days: 14
 
   build-ggt:
@@ -374,7 +437,7 @@ jobs:
         run: |
           cp ../scripts/stack-versions.json ../scripts/stack-sync.py .
           cp ../scripts/update.sh herdr-update.sh
-          sha256sum herdr-hc-* herdr-tui-* ggt-* stack-versions.json stack-sync.py herdr-update.sh | grep -v BUILD_INFO > SHA256SUMS
+          sha256sum herdr-hc-* herdr-tui-* ggt-* herdr-project-core-*.tar.gz stack-versions.json stack-sync.py herdr-update.sh | grep -v BUILD_INFO > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish prerelease
@@ -394,6 +457,12 @@ jobs:
 
           - \`ggt-*\`: git-graph-tui (\`$GGT_REPO\` at \`$GGT_REV\`), the files
             dock's Git Graph; herdr-update installs it beside herdr-tui.
+
+          Live Projects status and pane focus require the identity-capable hc
+          runtime on the Worker owner and the compatible Project Supervisor.
+          This release includes companion hc archives for Linux and macOS, built
+          from hc 0.1.23 plus the execution identity patch. The tested Supervisor
+          source is https://github.com/king0980692/goal-driven-agent/tree/$PROJECT_SUPERVISOR_REF.
 
           Both need an hc core with \`automatic_input\` (hc 0.1.18 or newer);
           kept terminals restart their program from its \`OSC 7577\` report on

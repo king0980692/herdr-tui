@@ -1,0 +1,988 @@
+From 32fa686929ef7403235ebcc1f60d36abd9f126fd Mon Sep 17 00:00:00 2001
+From: leon <king0980692@gmail.com>
+Date: Tue, 8 Dec 2026 01:42:17 +0800
+Subject: [PATCH] feat: attest live terminal executions
+
+---
+ crates/herdr-core/src/SKILL.md         |   7 ++
+ crates/herdr-core/src/api.rs           |  21 ++++
+ crates/herdr-core/src/api/run.rs       |   6 +-
+ crates/herdr-core/src/api/types.rs     |  36 +++++++
+ crates/herdr-core/src/cli.rs           |  16 ++-
+ crates/herdr-core/src/help.txt         |   1 +
+ crates/herdr-core/src/holder.rs        |   9 +-
+ crates/herdr-core/src/holder_proto.rs  |   4 +
+ crates/herdr-core/src/kept.rs          |   1 +
+ crates/herdr-core/src/remote.rs        |   1 +
+ crates/herdr-core/src/runtime.rs       |  70 +++++++++++--
+ crates/herdr-core/src/runtime/tests.rs |  87 +++++++++++++++-
+ crates/herdr-core/tests/keep.rs        |  29 +++++-
+ crates/herdr-core/tests/m0.rs          |   8 ++
+ crates/herdr-core/tests/m1.rs          |  10 +-
+ crates/herdr-core/tests/machines.rs    |  32 ++++++
+ schema/hc.openrpc.json                 | 136 +++++++++++++++++++++++++
+ 17 files changed, 451 insertions(+), 23 deletions(-)
+
+diff --git a/crates/herdr-core/src/SKILL.md b/crates/herdr-core/src/SKILL.md
+index 8479520..bce1a74 100644
+--- a/crates/herdr-core/src/SKILL.md
++++ b/crates/herdr-core/src/SKILL.md
+@@ -60,12 +60,19 @@ failed send: it may still have arrived; read first.
+ ```sh
+ hc ls                              # all live terminals, not just yours
+ hc get review                      # one terminal's observed state/status
++hc identity review --json          # canonical owner, address and live execution
+ hc send review "Focus on the first bug"
+ hc send --wait review "Recheck the fix"
+ hc read --lines 100 review          # screen plus history; waits return status only
+ hc interrupt review                # stop its current turn, not the process
+ ```
+ 
++`hc identity` requires a running core. Its `holder_instance` and
++`program_instance` appear together when the live holder verifies the program.
++`hc run --bg --json` includes `execution` when the holder supplied those
++identifiers at launch. Save that receipt to identify the original launch even
++if an alias is later rerouted or a kept terminal starts a replacement program.
++
+ In human-readable output, `ls` shows the `where` label or the current folder;
+ `get` shows the full current folder. Both fall back to the launch folder when
+ it is unknown. JSON keeps `cwd` as the launch folder; `get` also includes the
+diff --git a/crates/herdr-core/src/api.rs b/crates/herdr-core/src/api.rs
+index 9647c1b..9f0d48b 100644
+--- a/crates/herdr-core/src/api.rs
++++ b/crates/herdr-core/src/api.rs
+@@ -91,6 +91,9 @@ methods! { Ctx<'_>;
+     "terminal.get" => terminal_get, TerminalParams => Public,
+         "One terminal's facts, live or finished.",
+         errors ["not_found", "machine_unknown"];
++    "terminal.identity" => terminal_identity_get, IdentityParams => IdentityResult,
++        "Read a terminal's canonical owner and address, paired live holder and program instances when verified, and observed OSC status.",
++        errors ["not_found", "machine_unknown", "unavailable", "needs_update", "denied"];
+     "terminal.kill" => terminal_kill, TerminalParams => Public,
+         "End the program: hangup, then terminate, then kill. Returns the observed result.",
+         errors ["not_found", "machine_unknown", "unavailable"];
+@@ -325,6 +328,24 @@ async fn terminal_get(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcErr
+     result
+ }
+ 
++async fn terminal_identity_get(core: Ctx<'_>, p: IdentityParams) -> Result<IdentityResult, RpcError> {
++    let local = crate::addr::local(&p.terminal, &core.info.id, &core.info.name)?;
++    let st = core.lock();
++    let id = st.reg.resolve(local)?;
++    let t = &st.reg.terminals[&id];
++    let (holder_instance, program_instance) = st
++        .execution(&core.info.id, t)
++        .map_or((None, None), |execution| (Some(execution.holder_instance), Some(execution.program_instance)));
++    Ok(IdentityResult {
++        owner_core_id: core.info.id.clone(),
++        terminal_address: t.address.clone(),
++        holder_instance,
++        program_instance,
++        state: t.state.clone(),
++        status: t.status.as_ref().map(|status| status.state.clone()),
++    })
++}
++
+ async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+     let id = resolve(core, &p.terminal)?;
+     if core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+diff --git a/crates/herdr-core/src/api/run.rs b/crates/herdr-core/src/api/run.rs
+index 12e4c18..d9392c9 100644
+--- a/crates/herdr-core/src/api/run.rs
++++ b/crates/herdr-core/src/api/run.rs
+@@ -27,7 +27,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
+             p.env.insert(pager.into(), "cat".into());
+         }
+     }
+-    let started = start(core, p, template).await?;
++    let (started, execution) = start(core, p, template).await?;
+     let id = started.id();
+     let first_message = match first.filter(|text| !text.is_empty()) {
+         Some(text) => Some(core.first_message(id, quiet_ready, &text, caller.as_deref()).await),
+@@ -58,7 +58,7 @@ pub(super) async fn terminal_run(core: Ctx<'_>, mut p: RunParams) -> Result<RunR
+         }
+     };
+     core.flush_saved().await?;
+-    Ok(RunResult { terminal: Public(started), first_message, wait, output })
++    Ok(RunResult { terminal: Public(started), execution, first_message, wait, output })
+ }
+ 
+ /// Output a run hands back: at most `RUN_OUTPUT` bytes, whole lines from the
+@@ -92,7 +92,7 @@ pub(super) async fn start(
+     core: &Arc<Core>,
+     p: RunParams,
+     template: Option<crate::templates::Template>,
+-) -> Result<Terminal, RpcError> {
++) -> Result<crate::runtime::Started, RpcError> {
+     not_stopping(&core.lock())?;
+     core.ensure_holder().await.map_err(|e| {
+         RpcError::new(
+diff --git a/crates/herdr-core/src/api/types.rs b/crates/herdr-core/src/api/types.rs
+index 0d3d785..cc7e861 100644
+--- a/crates/herdr-core/src/api/types.rs
++++ b/crates/herdr-core/src/api/types.rs
+@@ -316,6 +316,39 @@ pub struct TerminalParams {
+     pub caller: Option<String>,
+ }
+ 
++#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
++pub struct IdentityParams {
++    /// The terminal: `t7`, a name, or `machine/t7`.
++    pub terminal: String,
++}
++
++#[derive(Serialize, JsonSchema)]
++pub struct Execution {
++    /// Stable id of the core that owns this terminal.
++    pub owner_core_id: String,
++    /// The terminal's canonical address (`t7` on its owner).
++    pub terminal_address: String,
++    pub holder_instance: String,
++    /// Non-secret identifier for this holder spawn; changes on replacement.
++    pub program_instance: String,
++}
++
++#[derive(Serialize, JsonSchema)]
++pub struct IdentityResult {
++    pub owner_core_id: String,
++    pub terminal_address: String,
++    /// Present together with `program_instance` when verified on a live holder link.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub holder_instance: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub program_instance: Option<String>,
++    /// The terminal lifecycle state (`live` or `finished`).
++    pub state: String,
++    /// The last observed root OSC 7501 state, if present.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub status: Option<String>,
++}
++
+ #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+ pub struct ListParams {
+     /// Include finished terminals.
+@@ -848,6 +881,9 @@ pub struct MachineListResult {
+ pub struct RunResult {
+     #[serde(flatten)]
+     pub terminal: Public,
++    /// Verified identity of the program acknowledged by the holder at launch.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub execution: Option<Execution>,
+     /// Template runs: whether the first message went in.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub first_message: Option<crate::templates::FirstMessage>,
+diff --git a/crates/herdr-core/src/cli.rs b/crates/herdr-core/src/cli.rs
+index d071ee4..5bbc17b 100644
+--- a/crates/herdr-core/src/cli.rs
++++ b/crates/herdr-core/src/cli.rs
+@@ -1,8 +1,8 @@
+ //! `hc`: one API call per command. Tables for people, JSON when piped or `--json`.
+ 
+ use crate::api::{
+-    AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
+-    SendParams, SubscribeParams, TerminalParams, WaitParams,
++    AttachParams, ExecParams, IdentityParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams,
++    ReadParams, RunParams, SendParams, SubscribeParams, TerminalParams, WaitParams,
+ };
+ use crate::client;
+ use crate::paths::Paths;
+@@ -49,6 +49,8 @@ enum Cmd {
+     },
+     /// Show one terminal.
+     Get(TerminalParams),
++    /// Read a terminal's canonical execution identity from a running core.
++    Identity(IdentityParams),
+     /// End a terminal's program (hangup, then escalate).
+     Kill(TerminalParams),
+     /// Remove a finished terminal.
+@@ -427,7 +429,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
+                 }
+             }
+             let mut json = short(&r);
+-            for key in ["first_message", "wait", "output"] {
++            for key in ["execution", "first_message", "wait", "output"] {
+                 if let Some(v) = r.get(key) {
+                     json[key] = v.clone();
+                 }
+@@ -457,6 +459,13 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
+             let human = describe(&r);
+             Out { json: r, human }
+         }
++        Cmd::Identity(p) => {
++            let stream = client::require_existing(&paths)?;
++            let r =
++                client::call(&stream, "terminal.identity", to(&p)).map_err(|e| client::explain_closed(&paths, e))?;
++            let human = serde_json::to_string_pretty(&r).unwrap_or_default();
++            Out { json: r, human }
++        }
+         Cmd::Kill(mut p) => {
+             (p.terminal, p.caller) = (pick(p.terminal)?, Some(caller()));
+             let r = call("terminal.kill", to(&p))?;
+@@ -821,6 +830,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
+     ("run", "terminal.run"),
+     ("ls", "terminal.list"),
+     ("get", "terminal.get"),
++    ("identity", "terminal.identity"),
+     ("kill", "terminal.kill"),
+     ("rm", "terminal.rm"),
+     ("label", "terminal.label"),
+diff --git a/crates/herdr-core/src/help.txt b/crates/herdr-core/src/help.txt
+index d2e133f..fd20e89 100644
+--- a/crates/herdr-core/src/help.txt
++++ b/crates/herdr-core/src/help.txt
+@@ -8,6 +8,7 @@ Terminals
+   ls                          list live terminals (--all: finished too)
+                               --table prints a table even when piped
+   get <t>                     show one terminal
++identity <t>                read canonical execution identity without starting core
+   attach [t]                  put this terminal on it (ctrl+\ detaches)
+   read <t>                    print its screen and history
+   kill <t>                    end its program
+diff --git a/crates/herdr-core/src/holder.rs b/crates/herdr-core/src/holder.rs
+index 53ee91e..31664e8 100644
+--- a/crates/herdr-core/src/holder.rs
++++ b/crates/herdr-core/src/holder.rs
+@@ -19,6 +19,7 @@ const BACKLOG_BYTES: usize = 8 << 20;
+ 
+ struct Term {
+     pid: u32,
++    program_instance: String,
+     pty: Arc<Pty>,
+     /// Input goes through its own thread: a program that stops reading blocks only itself.
+     input: std::sync::mpsc::Sender<Vec<u8>>,
+@@ -220,6 +221,7 @@ impl Holder {
+                         HeldTerminal {
+                             id: *id,
+                             pid: t.pid,
++                            program_instance: Some(t.program_instance.clone()),
+                             cols: t.cols,
+                             rows: t.rows,
+                             exit: t.exit,
+@@ -335,7 +337,8 @@ impl Holder {
+     fn spawn(self: &Arc<Self>, id: u32, spec: proto::Spawn) {
+         let mut st = self.lock();
+         if let Some(t) = st.terms.get(&id) {
+-            let frame = proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid: t.pid });
++            let spawned = proto::Spawned { pid: t.pid, program_instance: Some(t.program_instance.clone()) };
++            let frame = proto::json_frame(proto::SPAWNED, id, &spawned);
+             return self.to_core(&mut st, &frame);
+         }
+         if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
+@@ -356,6 +359,7 @@ impl Holder {
+             }
+             Ok((reader, mut writer, pty, child)) => {
+                 let pid = child.id();
++                let program_instance = platform::random_hex();
+                 let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+                 std::thread::spawn(move || {
+                     for bytes in queued {
+@@ -368,6 +372,7 @@ impl Holder {
+                     id,
+                     Term {
+                         pid,
++                        program_instance: program_instance.clone(),
+                         input,
+                         pty: Arc::new(pty),
+                         cols: spec.cols,
+@@ -383,7 +388,7 @@ impl Holder {
+                 let (holder, waiter) = (self.clone(), self.clone());
+                 std::thread::spawn(move || holder.pump(id, reader));
+                 std::thread::spawn(move || waiter.reap(id, child));
+-                proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid })
++                proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid, program_instance: Some(program_instance) })
+             }
+         };
+         self.to_core(&mut st, &frame);
+diff --git a/crates/herdr-core/src/holder_proto.rs b/crates/herdr-core/src/holder_proto.rs
+index a0717a6..762c3cc 100644
+--- a/crates/herdr-core/src/holder_proto.rs
++++ b/crates/herdr-core/src/holder_proto.rs
+@@ -98,6 +98,8 @@ pub struct Welcome {
+ pub struct HeldTerminal {
+     pub id: u32,
+     pub pid: u32,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub program_instance: Option<String>,
+     pub cols: u16,
+     pub rows: u16,
+     pub exit: Option<Exit>,
+@@ -118,6 +120,8 @@ pub struct Foreground {
+ #[derive(Serialize, Deserialize)]
+ pub struct Spawned {
+     pub pid: u32,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub program_instance: Option<String>,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+diff --git a/crates/herdr-core/src/kept.rs b/crates/herdr-core/src/kept.rs
+index c5ba5e6..d4dd473 100644
+--- a/crates/herdr-core/src/kept.rs
++++ b/crates/herdr-core/src/kept.rs
+@@ -32,6 +32,7 @@ const RESUMING: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; starting
+ 
+ impl Core {
+     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
++        st.set_program_instance(id, None);
+         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
+         if let Some(resume) = t.resume.take() {
+             crate::resume::remove_launch(&self.paths.state, resume.launch.as_deref());
+diff --git a/crates/herdr-core/src/remote.rs b/crates/herdr-core/src/remote.rs
+index d064789..af460a7 100644
+--- a/crates/herdr-core/src/remote.rs
++++ b/crates/herdr-core/src/remote.rs
+@@ -833,6 +833,7 @@ pub fn conn_key(conn: &Arc<Conn>) -> usize {
+ const ON_A_TERMINAL: &[&str] = &[
+     "terminal.attach",
+     "terminal.get",
++    "terminal.identity",
+     "terminal.kill",
+     "terminal.rm",
+     "terminal.label",
+diff --git a/crates/herdr-core/src/runtime.rs b/crates/herdr-core/src/runtime.rs
+index 2fb6421..3f67359 100644
+--- a/crates/herdr-core/src/runtime.rs
++++ b/crates/herdr-core/src/runtime.rs
+@@ -1,7 +1,7 @@
+ //! The core's live side: its link to the holder, one parsed screen per live
+ //! terminal, adoption after a restart, and what happens when a program ends.
+ 
+-use crate::api::CoreInfo;
++use crate::api::{CoreInfo, Execution};
+ use crate::holder_proto::{self as proto, Exit, Goodbye};
+ use crate::paths::Paths;
+ use crate::paths::{read_state, write_atomic};
+@@ -46,6 +46,8 @@ pub struct Core {
+     registry_writer: RegistryWriter,
+ }
+ 
++pub(crate) type Started = (crate::terminals::Terminal, Option<Execution>);
++
+ #[derive(Default)]
+ pub struct State {
+     pub reg: Registry,
+@@ -81,7 +83,7 @@ pub struct State {
+     pub stitched: HashMap<u32, (u64, crate::stitch::Capture)>,
+     /// Every holder we talk to: one of our build takes new terminals, older ones drain.
+     pub holders: Vec<Link>,
+-    pub pending: HashMap<u32, oneshot::Sender<Result<crate::terminals::Terminal, String>>>,
++    pub pending: HashMap<u32, oneshot::Sender<Result<Started, String>>>,
+     pub killing: HashSet<u32>,
+     pub stopping: bool,
+     pub machines: Vec<crate::machines::Machine>,
+@@ -119,6 +121,8 @@ pub struct Link {
+     pub instance: String,
+     /// Same build as this core: new terminals go here.
+     pub current: bool,
++    /// Program instances observed on this link, rebuilt from the holder on adoption.
++    programs: HashMap<u32, String>,
+     bye: mpsc::Sender<()>,
+     bye_rx: Option<mpsc::Receiver<()>>,
+ }
+@@ -130,6 +134,33 @@ impl State {
+         self.holders.iter().find(|l| l.instance == instance)
+     }
+ 
++    pub(crate) fn execution(&self, owner_core_id: &str, t: &crate::terminals::Terminal) -> Option<Execution> {
++        if !t.is_live() || t.pid.is_none() || t.reason.is_some() {
++            return None;
++        }
++        let link = self.link(t.id()).filter(|link| !link.instance.is_empty())?;
++        Some(Execution {
++            owner_core_id: owner_core_id.into(),
++            terminal_address: t.address.clone(),
++            holder_instance: link.instance.clone(),
++            program_instance: link.programs.get(&t.id())?.clone(),
++        })
++    }
++
++    pub(crate) fn set_program_instance(&mut self, id: u32, program: Option<String>) {
++        let instance = self.reg.terminals.get(&id).and_then(|t| t.holder.as_deref());
++        if let Some(link) = self.holders.iter_mut().find(|link| Some(link.instance.as_str()) == instance) {
++            match program.filter(|value| !value.is_empty()) {
++                Some(program) => {
++                    link.programs.insert(id, program);
++                }
++                None => {
++                    link.programs.remove(&id);
++                }
++            }
++        }
++    }
++
+     /// The holder new terminals go to.
+     pub fn current(&self) -> Option<&Link> {
+         self.holders.iter().find(|l| l.current)
+@@ -436,8 +467,15 @@ impl Core {
+                 }
+             }
+         });
+-        let link =
+-            Link { writer, pid: welcome.pid, instance: welcome.instance.clone(), current, bye, bye_rx: Some(bye_rx) };
++        let link = Link {
++            writer,
++            pid: welcome.pid,
++            instance: welcome.instance.clone(),
++            current,
++            programs: HashMap::new(),
++            bye,
++            bye_rx: Some(bye_rx),
++        };
+         if !current {
+             // Another build/login or already draining: retain its programs, take no new work.
+             link.send(&proto::frame(proto::DRAIN, 0, &[]));
+@@ -573,8 +611,11 @@ impl Core {
+                 let status = facts(rec) != heard;
+                 self.status_changed(st, id, crate::status::Change { status, root_report, ..Default::default() });
+             }
++            let program_instance = if h.exit.is_none() { h.program_instance.clone() } else { None };
+             if spawning {
+-                self.spawn_result(st, instance, id, Ok(h.pid));
++                self.spawn_result(st, instance, id, Ok(proto::Spawned { pid: h.pid, program_instance }));
++            } else {
++                st.set_program_instance(id, program_instance);
+             }
+             match h.exit {
+                 Some(exit) => exited.push((id, exit)),
+@@ -612,6 +653,10 @@ impl Core {
+         }
+         // Never leave the link open with nobody reading: the holder would wait on us.
+         let _ = stream.shutdown(std::net::Shutdown::Both);
++        // Relinking may wait on holder startup; stop offering proof from this link now.
++        if let Some(link) = self.lock().holders.iter_mut().find(|link| link.instance == instance) {
++            link.programs.clear();
++        }
+         // Only our reading failed (a panic, a bad frame): a holder still there takes us
+         // back. Not while stopping: the goodbye holds `holder_start` until this link ends.
+         let stopping = || self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst);
+@@ -721,7 +766,7 @@ impl Core {
+                 proto::OUTPUT => self.output(&mut st, id, &payload),
+                 proto::SPAWNED | proto::SPAWN_FAILED => {
+                     let result = if kind == proto::SPAWNED {
+-                        proto::parse::<proto::Spawned>(&payload).map(|s| s.pid).map_err(|e| e.to_string())
++                        proto::parse::<proto::Spawned>(&payload).map_err(|e| e.to_string())
+                     } else {
+                         Err(proto::parse::<proto::SpawnFailed>(&payload).map_or_else(|e| e.to_string(), |f| f.error))
+                     };
+@@ -751,12 +796,15 @@ impl Core {
+         Ok(false)
+     }
+ 
+-    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<u32, String>) {
++    fn spawn_result(&self, st: &mut State, instance: &str, id: u32, result: Result<proto::Spawned, String>) {
++        if st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.holder.as_deref() != Some(instance)) {
++            return;
++        }
+         // Recorded here, on the thread that also handles exits, so `created`
+         // always comes before `finished`.
+         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
+         let result = match (result, st.reg.terminals.get_mut(&id)) {
+-            (Ok(pid), Some(t)) if t.is_live() => {
++            (Ok(proto::Spawned { pid, program_instance }), Some(t)) if t.is_live() => {
+                 let restarted = t.reason.is_some();
+                 t.pid = Some(pid);
+                 if let Some(resume) = &mut t.resume {
+@@ -767,10 +815,12 @@ impl Core {
+                 t.exit_code = None;
+                 t.signal = None;
+                 let created = t.clone();
++                st.set_program_instance(id, program_instance);
++                let execution = st.execution(&self.info.id, &created);
+                 let public = serde_json::to_value(crate::terminals::Public(created.clone())).unwrap_or_default();
+                 self.emit(st, if restarted { "restarted" } else { "created" }, id, public);
+                 self.save(st);
+-                Ok(created)
++                Ok((created, execution))
+             }
+             (Ok(_), _) => {
+                 // Its run gave up waiting: nobody can address it, so it must not live.
+@@ -806,6 +856,7 @@ impl Core {
+         if !st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+             return;
+         }
++        st.set_program_instance(id, None);
+         let reason = if st.killing.remove(&id) {
+             "killed"
+         } else if reason == "exited" && st.reg.terminals[&id].keep && exit.code.is_none() && exit.signal.is_some() {
+@@ -878,6 +929,7 @@ impl Core {
+     }
+ 
+     pub fn remove(&self, st: &mut State, id: u32) {
++        st.set_program_instance(id, None);
+         // Gone before it is announced: a fresh snapshot for a subscriber that
+         // fell behind must not bring it back.
+         let Some(was) = st.reg.terminals.remove(&id) else { return };
+diff --git a/crates/herdr-core/src/runtime/tests.rs b/crates/herdr-core/src/runtime/tests.rs
+index 0dad8d9..96f6949 100644
+--- a/crates/herdr-core/src/runtime/tests.rs
++++ b/crates/herdr-core/src/runtime/tests.rs
+@@ -28,7 +28,15 @@ async fn image_streams_share_one_timer_task_and_keep_the_latest_deadline() {
+             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+         st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+-        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
++        st.holders.push(Link {
++            writer,
++            pid: 0,
++            instance: "fake".into(),
++            current: true,
++            programs: HashMap::new(),
++            bye,
++            bye_rx: None,
++        });
+         id
+     };
+     let viewer = Arc::new(crate::wire::Conn::default());
+@@ -146,6 +154,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
+             pid: 0,
+             instance: "fake".into(),
+             current: true,
++            programs: HashMap::new(),
+             bye: bye.clone(),
+             bye_rx: Some(done),
+         });
+@@ -192,7 +201,15 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
+     let (bye, _) = mpsc::channel();
+     {
+         let mut st = successor.lock();
+-        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
++        st.holders.push(Link {
++            writer,
++            pid: 0,
++            instance: "fake".into(),
++            current: true,
++            programs: HashMap::new(),
++            bye,
++            bye_rx: None,
++        });
+         let welcome = proto::Welcome {
+             version: proto::VERSION,
+             instance: "fake".into(),
+@@ -204,6 +221,7 @@ async fn handover_carries_held_replies_and_answers_including_final_holder_output
+             terminals: vec![proto::HeldTerminal {
+                 id,
+                 pid: 0,
++                program_instance: None,
+                 cols: 80,
+                 rows: 24,
+                 exit: None,
+@@ -239,7 +257,15 @@ async fn keys_pressed_during_a_paste_follow_its_submit() {
+             st.reg.create(crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() }, 0).unwrap();
+         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+         st.screens.insert(id, Screen::new(80, 24, 1 << 20));
+-        st.holders.push(Link { writer, pid: 0, instance: "fake".into(), current: true, bye, bye_rx: None });
++        st.holders.push(Link {
++            writer,
++            pid: 0,
++            instance: "fake".into(),
++            current: true,
++            programs: HashMap::new(),
++            bye,
++            bye_rx: None,
++        });
+         id
+     };
+     let person = Arc::new(crate::wire::Conn::default());
+@@ -365,6 +391,49 @@ fn test_core() -> (Arc<Core>, PathBuf) {
+     (core, root)
+ }
+ 
++#[test]
++fn a_legacy_holder_cannot_verify_execution_at_launch_or_adoption() {
++    let (core, root) = test_core();
++    {
++        let mut st = core.lock();
++        let new = crate::terminals::NewTerminal { argv: vec!["sh".into()], ..Default::default() };
++        let id = st.reg.create(new, 0).unwrap();
++        st.reg.terminals.get_mut(&id).unwrap().holder = Some("legacy".into());
++        let (writer, _frames) = mpsc::channel();
++        let (bye, _) = mpsc::channel();
++        st.holders.push(Link {
++            writer,
++            instance: "legacy".into(),
++            pid: 1,
++            current: true,
++            programs: HashMap::new(),
++            bye,
++            bye_rx: None,
++        });
++        let (tx, mut rx) = oneshot::channel();
++        st.pending.insert(id, tx);
++        core.spawn_result(&mut st, "legacy", id, proto::parse(br#"{"pid":2}"#).map_err(|e| e.to_string()));
++        let (started, receipt) = rx.try_recv().unwrap().unwrap();
++        assert_eq!(started.pid, Some(2));
++        assert!(receipt.is_none());
++        let held = serde_json::from_value(json!({"id": id, "pid": 2, "cols": 80, "rows": 24})).unwrap();
++        let welcome = proto::Welcome {
++            version: proto::VERSION,
++            instance: "legacy".into(),
++            pid: 1,
++            build: String::new(),
++            login_session: None,
++            draining: false,
++            previous: "crash".into(),
++            terminals: vec![held],
++        };
++        assert_eq!(core.adopt(&mut st, &welcome, HashMap::new()).0, vec![id]);
++        assert!(st.execution(&core.info.id, &st.reg.terminals[&id]).is_none());
++    }
++    drop(core);
++    remove_root(root);
++}
++
+ #[tokio::test]
+ async fn label_and_kill_reply_with_the_record_observed_before_flushing() {
+     for method in ["terminal.kill", "terminal.label"] {
+@@ -547,7 +616,16 @@ fn on_fake_holder(root: &std::path::Path, answers: &[&str]) -> (Arc<Core>, u32,
+         st.reg.terminals.get_mut(&id).unwrap().holder = Some("fake".into());
+         id
+     };
+-    let held = proto::HeldTerminal { id, pid: 0, cols: 80, rows: 24, exit: None, raw_offset: 0, saved_offset: 0 };
++    let held = proto::HeldTerminal {
++        id,
++        pid: 0,
++        program_instance: None,
++        cols: 80,
++        rows: 24,
++        exit: None,
++        raw_offset: 0,
++        saved_offset: 0,
++    };
+     let welcome = proto::Welcome {
+         version: proto::VERSION,
+         instance: "fake".into(),
+@@ -756,6 +834,7 @@ fn status_events_on_crash_adoption(tail: &[u8]) -> Vec<Value> {
+         terminals: vec![proto::HeldTerminal {
+             id,
+             pid: 1,
++            program_instance: None,
+             cols: 80,
+             rows: 24,
+             exit: None,
+diff --git a/crates/herdr-core/tests/keep.rs b/crates/herdr-core/tests/keep.rs
+index b9d9a3b..efb739b 100644
+--- a/crates/herdr-core/tests/keep.rs
++++ b/crates/herdr-core/tests/keep.rs
+@@ -70,7 +70,17 @@ fn lost_kept_terminal_restarts_in_place_in_its_last_folder() {
+ #[test]
+ fn kept_terminal_survives_core_crash_and_recovers_if_its_holder_is_also_lost() {
+     let s = Session::new();
+-    let t = run(&s, &["--keep", "sleep", "100"]);
++    let launched = s.json(&["run", "--bg", "--keep", "sleep", "100"]);
++    let t = launched["address"].as_str().unwrap().to_string();
++    let identity = || s.json(&["identity", &t]);
++    let first = identity();
++    assert_eq!(first["state"], "live");
++    assert!(first.get("status").is_none());
++    assert_eq!(first["terminal_address"], t);
++    for key in ["owner_core_id", "terminal_address", "holder_instance", "program_instance"] {
++        assert!(first[key].as_str().is_some_and(|value| !value.is_empty()), "{first}");
++        assert_eq!(launched["execution"][key], first[key], "{launched}");
++    }
+     let config = s.root.join("config/herdr-core/config.toml");
+     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+     std::fs::write(&config, r#"shell = ["/bin/sh", "-c", "echo configured-restore; exec /bin/sh"]"#).unwrap();
+@@ -81,6 +91,7 @@ fn kept_terminal_survives_core_crash_and_recovers_if_its_holder_is_also_lost() {
+     }
+     wait_until("core gone", || !s.connect_ok());
+     assert_eq!(get(&s, &t)["pid"], old, "surviving holder is adopted, not replaced");
++    assert_eq!(identity(), first);
+     let status = s.json(&["server", "status"]);
+     unsafe {
+         libc::kill(status["pid"].as_i64().unwrap() as i32, libc::SIGKILL);
+@@ -90,7 +101,16 @@ fn kept_terminal_survives_core_crash_and_recovers_if_its_holder_is_also_lost() {
+     wait_until("replacement on start", || get(&s, &t)["pid"].as_i64().is_some_and(|p| p != old));
+     assert_eq!(get(&s, &t)["state"], "live");
+     wait_until("configured restored shell", || text(&s, &t).contains("configured-restore"));
++    let replacement = identity();
++    assert_eq!(replacement["terminal_address"], first["terminal_address"]);
++    assert_eq!(replacement["owner_core_id"], first["owner_core_id"]);
++    assert!(replacement["program_instance"].is_string());
++    assert_ne!(replacement["program_instance"], first["program_instance"]);
+     assert!(!pid_alive(old));
++    s.json(&["kill", &t]);
++    let finished = identity();
++    assert_eq!(finished["state"], "finished");
++    assert!(finished.get("holder_instance").is_none() && finished.get("program_instance").is_none(), "{finished}");
+ }
+ 
+ #[test]
+@@ -150,6 +170,8 @@ fn recovery_saves_only_client_overrides_and_refreshes_the_core_environment() {
+ fn signal_death_is_lost_only_when_kept() {
+     let s = Session::new();
+     let t = run(&s, &["--keep", "sleep", "100"]);
++    let identity = || s.json(&["identity", &t]);
++    let first = identity();
+     let old = get(&s, &t)["pid"].as_i64().unwrap();
+     let mut events = s.connect();
+     events.call(1, "events.subscribe", serde_json::json!({"terminal": t}));
+@@ -160,6 +182,11 @@ fn signal_death_is_lost_only_when_kept() {
+     assert_eq!(event["params"]["data"]["reason"], "signaled");
+     assert_pending_input(&s, &t);
+     wait_until("fresh shell after signal", || get(&s, &t)["pid"].as_i64().is_some_and(|p| p != old));
++    let replacement = identity();
++    assert_eq!(replacement["holder_instance"], first["holder_instance"]);
++    assert_eq!(replacement["terminal_address"], first["terminal_address"]);
++    assert!(replacement["program_instance"].is_string());
++    assert_ne!(replacement["program_instance"], first["program_instance"]);
+     let t = run(&s, &["sleep", "100"]);
+     unsafe {
+         libc::kill(get(&s, &t)["pid"].as_i64().unwrap() as i32, libc::SIGTERM);
+diff --git a/crates/herdr-core/tests/m0.rs b/crates/herdr-core/tests/m0.rs
+index 1ccb963..c5ee57b 100644
+--- a/crates/herdr-core/tests/m0.rs
++++ b/crates/herdr-core/tests/m0.rs
+@@ -60,6 +60,14 @@ fn autostarts_and_keeps_its_identity_across_restarts() {
+     assert_ne!(second["pid"].as_i64().unwrap(), pid);
+ }
+ 
++#[test]
++fn identity_does_not_start_a_stopped_core() {
++    let s = Session::new();
++    let (_, error) = s.err(&["identity", "t1", "--json"]);
++    assert_eq!(error["error"]["kind"], "unavailable", "{error}");
++    assert!(!s.connect_ok());
++}
++
+ #[test]
+ fn concurrent_commands_start_one_core() {
+     let s = Session::new();
+diff --git a/crates/herdr-core/tests/m1.rs b/crates/herdr-core/tests/m1.rs
+index 879bb45..81db58b 100644
+--- a/crates/herdr-core/tests/m1.rs
++++ b/crates/herdr-core/tests/m1.rs
+@@ -672,7 +672,14 @@ fn a_draining_holder_keeps_its_programs_and_refuses_new_work_after_reconnect() {
+     raw_spawn(&mut core, 1, &["sleep", "100"]);
+     let (kind, id, payload) = proto::read(&mut core).unwrap().unwrap();
+     assert_eq!((kind, id), (proto::SPAWNED, 1));
+-    let pid = proto::parse::<proto::Spawned>(&payload).unwrap().pid as i64;
++    let spawned: proto::Spawned = proto::parse(&payload).unwrap();
++    let pid = spawned.pid as i64;
++    assert!(spawned.program_instance.as_ref().is_some_and(|id| !id.is_empty()));
++    raw_spawn(&mut core, 1, &["sleep", "100"]);
++    let (kind, id, duplicate) = proto::read(&mut core).unwrap().unwrap();
++    assert_eq!((kind, id), (proto::SPAWNED, 1));
++    let duplicate: proto::Spawned = proto::parse(&duplicate).unwrap();
++    assert_eq!((duplicate.pid, duplicate.program_instance), (spawned.pid, spawned.program_instance.clone()));
+     raw_send(&mut core, proto::frame(proto::DRAIN, 0, &[]));
+     raw_send(&mut core, proto::frame(proto::FOREGROUND, 1, &[]));
+     assert_eq!(proto::read(&mut core).unwrap().unwrap().0, proto::FOREGROUND_IS);
+@@ -680,6 +687,7 @@ fn a_draining_holder_keeps_its_programs_and_refuses_new_work_after_reconnect() {
+     let (mut next, welcome) = raw_hello(&socket);
+     assert!(welcome.draining);
+     assert_eq!(welcome.terminals[0].pid as i64, pid);
++    assert_eq!(welcome.terminals[0].program_instance, spawned.program_instance);
+     assert_eq!(proto::read(&mut next).unwrap().unwrap().0, proto::TAIL);
+     raw_spawn(&mut next, 2, &["sleep", "100"]);
+     let (kind, id, payload) = proto::read(&mut next).unwrap().unwrap();
+diff --git a/crates/herdr-core/tests/machines.rs b/crates/herdr-core/tests/machines.rs
+index 9069b4c..afcbdd9 100644
+--- a/crates/herdr-core/tests/machines.rs
++++ b/crates/herdr-core/tests/machines.rs
+@@ -25,6 +25,38 @@ fn a_machine_is_added_renamed_kept_and_forgotten() {
+     assert_eq!(s.json(&["machine", "ls"])["machines"], json!([]));
+ }
+ 
++#[test]
++fn execution_receipt_and_identity_keep_the_owners_address_through_a_machine_rename() {
++    let rohan = Session::new();
++    let mut s = Session::new();
++    s.env.push(fake_ssh(&s, &[("rohan", &rohan)]));
++    let owner = s.json(&["machine", "add", "rohan"])["id"].as_str().unwrap().to_string();
++    let launched = s.json(&[
++        "run",
++        "--bg",
++        "--on",
++        "rohan",
++        "--name",
++        "review",
++        "sh",
++        "-c",
++        r"printf '\033]7501;state=working\033\\'; exec sleep 100",
++    ]);
++    let receipt = &launched["execution"];
++    assert_eq!(receipt["owner_core_id"], owner);
++    let terminal = receipt["terminal_address"].as_str().unwrap();
++    assert_eq!(launched["address"], format!("rohan/{terminal}"));
++    wait_until("OSC report observed", || s.json(&["identity", "rohan/review"])["status"] == "working");
++    s.json(&["machine", "rename", "rohan", "vps"]);
++    let identity = s.json(&["identity", &format!("{owner}/{terminal}")]);
++    assert_eq!(identity, s.json(&["identity", "vps/review"]));
++    assert_eq!(identity["status"], "working");
++    for key in ["owner_core_id", "terminal_address", "holder_instance", "program_instance"] {
++        assert!(receipt[key].is_string(), "{receipt}");
++        assert_eq!(identity[key], receipt[key], "{identity}");
++    }
++}
++
+ #[test]
+ fn long_host_labels_get_short_names_and_numbered_collisions() {
+     let first = Session::new();
+diff --git a/schema/hc.openrpc.json b/schema/hc.openrpc.json
+index 056559a..2e4dcea 100644
+--- a/schema/hc.openrpc.json
++++ b/schema/hc.openrpc.json
+@@ -192,6 +192,32 @@
+         ],
+         "type": "object"
+       },
++      "Execution": {
++        "properties": {
++          "holder_instance": {
++            "type": "string"
++          },
++          "owner_core_id": {
++            "description": "Stable id of the core that owns this terminal.",
++            "type": "string"
++          },
++          "program_instance": {
++            "description": "Non-secret identifier for this holder spawn; changes on replacement.",
++            "type": "string"
++          },
++          "terminal_address": {
++            "description": "The terminal's canonical address (`t7` on its owner).",
++            "type": "string"
++          }
++        },
++        "required": [
++          "owner_core_id",
++          "terminal_address",
++          "holder_instance",
++          "program_instance"
++        ],
++        "type": "object"
++      },
+       "FileReadResult": {
+         "properties": {
+           "first": {
+@@ -399,6 +425,46 @@
+         ],
+         "type": "object"
+       },
++      "IdentityResult": {
++        "properties": {
++          "holder_instance": {
++            "description": "Present together with `program_instance` when verified on a live holder link.",
++            "type": [
++              "string",
++              "null"
++            ]
++          },
++          "owner_core_id": {
++            "type": "string"
++          },
++          "program_instance": {
++            "type": [
++              "string",
++              "null"
++            ]
++          },
++          "state": {
++            "description": "The terminal lifecycle state (`live` or `finished`).",
++            "type": "string"
++          },
++          "status": {
++            "description": "The last observed root OSC 7501 state, if present.",
++            "type": [
++              "string",
++              "null"
++            ]
++          },
++          "terminal_address": {
++            "type": "string"
++          }
++        },
++        "required": [
++          "owner_core_id",
++          "terminal_address",
++          "state"
++        ],
++        "type": "object"
++      },
+       "IdleOrWorking": {
+         "enum": [
+           "idle",
+@@ -800,6 +866,17 @@
+             "default": false,
+             "type": "boolean"
+           },
++          "execution": {
++            "anyOf": [
++              {
++                "$ref": "#/components/schemas/Execution"
++              },
++              {
++                "type": "null"
++              }
++            ],
++            "description": "Verified identity of the program acknowledged by the holder at launch."
++          },
+           "exit_code": {
+             "format": "int32",
+             "type": [
+@@ -2110,6 +2187,65 @@
+         }
+       }
+     },
++    {
++      "description": "Read a terminal's canonical owner and address, paired live holder and program instances when verified, and observed OSC status.",
++      "errors": [
++        {
++          "code": -32000,
++          "data": {
++            "kind": "not_found"
++          },
++          "message": "not_found"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "machine_unknown"
++          },
++          "message": "machine_unknown"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "unavailable"
++          },
++          "message": "unavailable"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "needs_update"
++          },
++          "message": "needs_update"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "denied"
++          },
++          "message": "denied"
++        }
++      ],
++      "name": "terminal.identity",
++      "paramStructure": "by-name",
++      "params": [
++        {
++          "description": "The terminal: `t7`, a name, or `machine/t7`.",
++          "name": "terminal",
++          "required": true,
++          "schema": {
++            "description": "The terminal: `t7`, a name, or `machine/t7`.",
++            "type": "string"
++          }
++        }
++      ],
++      "result": {
++        "name": "result",
++        "schema": {
++          "$ref": "#/components/schemas/IdentityResult"
++        }
++      }
++    },
+     {
+       "description": "End the program: hangup, then terminate, then kill. Returns the observed result.",
+       "errors": [

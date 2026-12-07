@@ -490,12 +490,16 @@ impl App {
             return pane_not_found(id, &target.pane_id);
         };
 
+        self.focus_api_pane(id, ws_idx, pane_id)
+    }
+
+    pub(super) fn focus_api_pane(&mut self, id: String, ws_idx: usize, pane_id: PaneId) -> String {
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
         self.state.mark_active_tab_seen();
         self.state.mode = crate::app::Mode::Terminal;
 
         let Some(pane) = self.pane_info(ws_idx, pane_id) else {
-            return pane_not_found(id, &target.pane_id);
+            return encode_error(id, "pane_not_found", "pane not found");
         };
         encode_success(id, ResponseResult::PaneInfo { pane })
     }

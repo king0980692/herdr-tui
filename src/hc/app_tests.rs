@@ -412,6 +412,179 @@ pub(super) fn restore_into(app: &mut crate::app::App, snapshot: &persist::Sessio
     app.state.assert_invariants_for_test();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hc_execution_presentation_checks_live_identity_and_detaches_after_restore() {
+    let execution = json!({
+        "owner_core_id":"core-test", "terminal_address":"t1",
+        "holder_instance":"holder", "program_instance":"worker"
+    });
+    let mut live = execution.clone();
+    live["state"] = json!("live");
+    let mut replacement = live.clone();
+    replacement["program_instance"] = json!("replacement");
+    let (mut client, mut server) = tests::test_client();
+    Arc::get_mut(&mut client.hello)
+        .unwrap()
+        .methods
+        .insert("terminal.identity".into());
+    let calls = client.next_id.clone();
+    let mut app = app(TerminalFactory::Unavailable("fixture".into()));
+    restore_into(
+        &mut app,
+        &saved(json!({"core_id":"other-core","address":"t1"})),
+    );
+    app.terminal_factory = TerminalFactory::test_hc(client.clone());
+    let (done, mut closed) = tokio::sync::oneshot::channel();
+    let source = tokio::spawn(async move {
+        for (method, response) in [
+            ("terminal.identity", live.clone()),
+            (
+                "events.subscribe",
+                json!({"channel":2,"seq":1,"terminals":[{"address":"t1","state":"live"}]}),
+            ),
+            (
+                "terminal.attach",
+                json!({"channel":3,"automatic_input":true}),
+            ),
+            ("terminal.identity", live.clone()),
+            ("terminal.identity", live.clone()), // Idempotent presentation.
+            ("terminal.identity", live.clone()), // Focus.
+            ("terminal.identity", replacement),
+            ("terminal.identity", live.clone()), // Restore checks again before and after attach.
+            (
+                "events.subscribe",
+                json!({"channel":4,"seq":1,"terminals":[{"address":"t1","state":"live"}]}),
+            ),
+            (
+                "terminal.attach",
+                json!({"channel":5,"automatic_input":true}),
+            ),
+            ("terminal.identity", live),
+        ] {
+            let request = loop {
+                let frame = tests::read_frame(&mut server).await;
+                if frame.channel == 0 && frame.kind == DATA {
+                    break serde_json::from_slice::<Value>(&frame.payload).unwrap();
+                }
+            };
+            assert_eq!(request["method"], method);
+            assert_eq!(request["params"]["terminal"], "t1");
+            runtime_tests::reply(&mut server, request["id"].clone(), response).await;
+        }
+        loop {
+            tokio::select! {
+                _ = &mut closed => break,
+                frame = tests::read_frame(&mut server) => {
+                    assert_ne!((frame.channel, frame.kind), (0, DATA), "close must only detach the Worker");
+                }
+            }
+        }
+    });
+    let request = |app: &mut crate::app::App, method, params| -> Value {
+        serde_json::from_str(&app.handle_api_request(
+            serde_json::from_value(json!({"id":"test","method":method,"params":params})).unwrap(),
+        ))
+        .unwrap()
+    };
+    let present = json!({"workspace_id":"wA","execution":execution});
+    let result = request(&mut app, "pane.present_execution", present.clone());
+    let pane = &result["result"]["pane"];
+    assert!(pane["pane_id"].is_string(), "{result}");
+    assert_eq!(app.state.workspaces[0].tabs.len(), 2);
+    assert_eq!(app.state.workspaces[0].active_tab, 0);
+    assert_eq!(
+        request(&mut app, "pane.present_execution", present)["result"]["pane"]["pane_id"],
+        pane["pane_id"]
+    );
+    assert_eq!(app.state.workspaces[0].tabs.len(), 2);
+    assert_eq!(
+        request(&mut app, "pane.focus_execution", execution.clone())["result"]["pane"]["pane_id"],
+        pane["pane_id"]
+    );
+    assert_eq!(app.state.workspaces[0].active_tab, 1);
+    app.state.workspaces[0].switch_tab(0);
+    assert_eq!(
+        request(&mut app, "pane.focus_execution", execution.clone())["error"]["code"],
+        "execution_unavailable"
+    );
+    assert_eq!(app.state.workspaces[0].active_tab, 0);
+    let mut missing = execution.clone();
+    missing["terminal_address"] = json!("t2");
+    assert_eq!(
+        request(&mut app, "pane.focus_execution", missing)["error"]["code"],
+        "pane_not_found"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 9);
+
+    let snapshot = persist::capture(
+        &app.state.workspaces,
+        &app.state.terminals,
+        &app.terminal_runtimes,
+        Some(0),
+        0,
+    );
+    let saved_binding = snapshot.workspaces[0].tabs[1]
+        .panes
+        .values()
+        .next()
+        .unwrap()
+        .hc_binding
+        .as_ref()
+        .unwrap();
+    assert_eq!(saved_binding, &json!({"viewer_execution": execution}));
+    assert!(serde_json::from_value::<state::TerminalBinding>(saved_binding.clone()).is_err());
+    let close = request(&mut app, "tab.close", json!({"tab_id": pane["tab_id"]}));
+    assert!(close.get("error").is_none(), "{close}");
+    app.shutdown_detached_terminal_runtimes();
+    assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+
+    let mut restored = self::app(TerminalFactory::test_hc(client));
+    restore_into(&mut restored, &snapshot);
+    let worker = restored.state.workspaces[0].tabs[1].root_pane;
+    let worker_id = restored.state.workspaces[0].terminal_id(worker).unwrap();
+    assert!(restored.terminal_runtimes.get(worker_id).is_some());
+    assert!(restored.state.terminals[worker_id]
+        .hc_viewer_execution
+        .is_some());
+    let close = request(
+        &mut restored,
+        "pane.close",
+        json!({"pane_id": pane["pane_id"]}),
+    );
+    assert!(close.get("error").is_none(), "{close}");
+    restored.shutdown_detached_terminal_runtimes();
+    assert_eq!(restored.state.workspaces[0].tabs.len(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 13);
+    done.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), source)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn hc_execution_offline_restored_workspace_can_close_without_termination() {
+    let mut app = app(TerminalFactory::Unavailable("offline".into()));
+    restore_into(
+        &mut app,
+        &saved(json!({"viewer_execution": {
+            "owner_core_id":"core-test", "terminal_address":"t1",
+            "holder_instance":"holder", "program_instance":"worker"
+        }})),
+    );
+    let response: Value = serde_json::from_str(
+        &app.handle_api_request(
+            serde_json::from_value(json!({
+                "id":"close", "method":"workspace.close", "params":{"workspace_id":"wA"}
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(app.state.workspaces.is_empty());
+}
+
 #[test]
 fn hc_app_offline_close_keeps_binding_and_does_not_report_success() {
     let binding = json!({"core_id":"saved-core","address":"t17"});

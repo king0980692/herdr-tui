@@ -154,6 +154,8 @@ operations::define_operations! {
     RuntimeSource(EmptyParams) => "runtime.source", false, false;
     RuntimeMachines(EmptyParams) => "runtime.machines", false, false;
     RuntimeRequest(RuntimeRequestParams) => "runtime.request", false, false;
+    PaneFocusExecution(TerminalExecution) => "pane.focus_execution", true, true;
+    PanePresentExecution(PanePresentExecutionParams) => "pane.present_execution", true, false;
 }
 
 #[cfg(test)]

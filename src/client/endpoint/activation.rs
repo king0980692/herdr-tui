@@ -422,6 +422,10 @@ impl PendingEndpointActivation {
                 }
                 *focus_request_id = None;
                 *focus_request_target = None;
+                let resolves_execution = matches!(
+                    requested,
+                    crate::client::shell::ClientEndpointFocusTarget::Execution(_)
+                );
                 if self.focus != Some(requested) {
                     *focus_acknowledged = false;
                     if let Err(message) = self.send_latest_focus(endpoints) {
@@ -431,6 +435,13 @@ impl PendingEndpointActivation {
                         };
                     }
                     return self.progress();
+                }
+                if resolves_execution {
+                    if let crate::api::schema::ResponseResult::PaneInfo { pane } = result {
+                        self.focus = Some(crate::client::shell::ClientEndpointFocusTarget::Pane(
+                            pane.pane_id,
+                        ));
+                    }
                 }
                 *focus_acknowledged = true;
                 self.progress()
@@ -1212,6 +1223,7 @@ impl PendingEndpointActivation {
             Some(crate::client::shell::ClientEndpointFocusTarget::Workspace(workspace_id)) => {
                 evidence.focused_workspace_id.as_deref() == Some(workspace_id)
             }
+            Some(crate::client::shell::ClientEndpointFocusTarget::Execution(_)) => false,
             None => true,
         }
     }

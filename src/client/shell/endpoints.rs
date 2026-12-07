@@ -43,6 +43,7 @@ pub(crate) enum ClientEndpointFocusTarget {
     Workspace(String),
     Tab(String),
     Pane(String),
+    Execution(crate::api::schema::TerminalExecution),
     #[cfg(windows)]
     Notification {
         pane_id: String,
