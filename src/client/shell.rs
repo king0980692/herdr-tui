@@ -32,6 +32,7 @@ mod notification_policy;
 mod notifications;
 mod overlay_input;
 mod preferences;
+mod project_sidebar;
 mod render;
 mod scroll;
 mod settings;

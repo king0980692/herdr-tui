@@ -32,6 +32,7 @@ mod input;
 mod jump_request;
 mod loop_config;
 mod notifications;
+mod project_source;
 mod shell;
 mod shell_runtime;
 mod startup;
@@ -687,6 +688,11 @@ async fn run_client_loop(
             catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
         }
         jump_request::watch(event_tx.clone(), should_quit.clone());
+        project_source::watch(
+            crate::config::config_path().with_file_name("project-view.toml"),
+            event_tx.clone(),
+            should_quit.clone(),
+        );
     }
 
     // This (foreground) client owns the prefix ASCII input-source switch
@@ -928,6 +934,17 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
+            ClientLoopEvent::ProjectSource(source) => {
+                if let Some(shell) = state.shell.as_mut() {
+                    if shell.update_project_source(source) {
+                        if let Some(frame) =
+                            shell.compose(state.reported_size.0, state.reported_size.1)
+                        {
+                            state.present_frame(frame);
+                        }
+                    }
+                }
+            }
             ClientLoopEvent::SharedMachines(sources) => pending_shared = Some(sources),
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {

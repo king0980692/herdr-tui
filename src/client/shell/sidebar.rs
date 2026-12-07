@@ -215,15 +215,13 @@ pub(crate) fn render_sidebar(
         crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
     hits.sidebar_section_divider =
         crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
-    put_text(
+    super::super::project_sidebar::render_header(
         buffer,
-        workspace_area.x,
-        workspace_area.y,
-        workspace_area.width,
+        workspace_area,
         " spaces",
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::BOLD),
+        config.mouse_capture && !state.sidebar_collapsed,
+        palette,
+        hits,
     );
 
     let entries = workspace_entries(snapshot, state.collapsed_groups);
