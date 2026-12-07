@@ -237,6 +237,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) collapsed_groups: &'a HashSet<String>,
     pub(super) remote_collapsed_groups: &'a HashMap<ClientEndpointId, HashSet<String>>,
     pub(super) workspace_scroll: &'a mut usize,
+    pub(super) projects: &'a project_sidebar::ProjectsSidebar,
     pub(super) agent_scroll: &'a mut usize,
     pub(super) agent_sections_folded: &'a HashSet<super::agent_sections::AgentSection>,
     pub(super) tab_scroll: &'a mut usize,
@@ -269,7 +270,16 @@ pub(super) fn render_shell(
         );
     }
     if layout.sidebar.width > 0 {
-        if state.endpoints.len() > 1 {
+        if !state.sidebar_collapsed && state.projects.open {
+            project_sidebar::render_sidebar(
+                buffer,
+                layout.sidebar,
+                Some(snapshot),
+                config,
+                &mut state,
+                &mut hits,
+            );
+        } else if state.endpoints.len() > 1 {
             if state.sidebar_collapsed {
                 super::endpoint_sidebar::render_collapsed(
                     buffer,

@@ -684,7 +684,11 @@ impl ClientShellState {
         self.update_link_hover(mouse, outcome);
         let point = (mouse.column, mouse.row);
         // A click gives the files dock the keys, or takes them back.
-        if matches!(mouse.kind, MouseEventKind::Down(_)) && self.overlay.is_none() {
+        if matches!(mouse.kind, MouseEventKind::Down(_))
+            && self.overlay.is_none()
+            && !contains(self.hits.project_switch, point)
+            && !contains(self.hits.project_body, point)
+        {
             let in_dock = self
                 .hits
                 .dock
@@ -1798,7 +1802,7 @@ impl ClientShellState {
             outcome.repaint = true;
             return;
         }
-        if self.scroll_in_progress_selection(mouse, outcome) {
+        if self.scroll_in_progress_selection(mouse, outcome) || self.project_mouse(mouse, outcome) {
             return;
         }
 

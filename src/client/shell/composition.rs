@@ -62,12 +62,13 @@ impl ClientShellState {
             collapsed_groups: &self.collapsed_groups,
             remote_collapsed_groups: &self.remote_collapsed_groups,
             workspace_scroll: &mut self.workspace_scroll,
+            projects: &self.projects,
             agent_scroll: &mut self.agent_scroll,
             agent_sections_folded: &self.agent_sections_folded,
             tab_scroll: &mut self.tab_scroll,
             reveal_focused_workspace: &mut self.reveal_focused_workspace,
             reveal_focused_tab: &mut self.reveal_focused_tab,
-            sidebar_collapsed: false,
+            sidebar_collapsed: self.sidebar_collapsed || layout.sidebar.is_empty(),
             sidebar_section_split: self.sidebar_section_split,
             tab_drag_insert_index: None,
             selected_workspace_id: self
@@ -79,7 +80,16 @@ impl ClientShellState {
             dragged_workspace_id: None,
             workspace_drop_indicator_row: None,
         };
-        if let Some(snapshot) = local_snapshot {
+        if self.projects.open && !self.sidebar_collapsed && !layout.sidebar.is_empty() {
+            project_sidebar::render_sidebar(
+                &mut buffer,
+                sidebar,
+                local_snapshot.or(self.snapshot.as_deref()),
+                &self.config,
+                &mut render_state,
+                &mut self.hits,
+            );
+        } else if let Some(snapshot) = local_snapshot {
             render::render_sidebar(
                 &mut buffer,
                 sidebar,
@@ -219,6 +229,7 @@ impl ClientShellState {
                 collapsed_groups: &self.collapsed_groups,
                 remote_collapsed_groups: &self.remote_collapsed_groups,
                 workspace_scroll: &mut self.workspace_scroll,
+                projects: &self.projects,
                 agent_scroll: &mut self.agent_scroll,
                 agent_sections_folded: &self.agent_sections_folded,
                 tab_scroll: &mut self.tab_scroll,

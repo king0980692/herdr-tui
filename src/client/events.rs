@@ -25,6 +25,7 @@ pub(super) enum ClientLoopEvent {
     },
     EndpointSupervisor(endpoint::EndpointSupervisorEvent),
     EndpointCatalog(Result<Vec<endpoint::SavedSshEndpoint>, String>),
+    ProjectSource(super::project_source::SourceView),
     SharedMachines(Vec<endpoint::SharedEndpoint>),
     HostPower(crate::platform::HostPowerEvent),
     ActivateEndpoint {

@@ -704,6 +704,14 @@ impl ClientShellState {
                     self.record_binding(binding, outcome);
                     return None;
                 }
+                // Let configured prefix bindings take precedence over the sidebar shortcut.
+                if matches!(key.code, KeyCode::Char('v' | 'V'))
+                    && key.modifiers == KeyModifiers::SHIFT
+                    && !self.sidebar_collapsed
+                    && !self.mobile_layout_active()
+                {
+                    self.toggle_projects();
+                }
                 self.mode = return_mode;
                 outcome.repaint = true;
                 None

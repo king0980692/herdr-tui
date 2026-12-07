@@ -485,6 +485,25 @@ Metadata reporters provide values only; styling stays in the local sidebar confi
 
 Sidebar row settings affect only the expanded desktop sidebar. Collapsed and mobile views keep their compact layouts.
 
+### Read-only Projects view
+
+In the expanded desktop sidebar, click `[View]` above `menu` to switch between the machine or space list and Projects. With the sidebar expanded, you can also press the configured prefix followed by `Shift+V` if that chord is free. Click a Project or Supervisor heading to fold its rows. **Others** is collapsed by default and lists workspaces without a verified Project link, including workspaces whose relationship is still unknown. Scroll to see more tasks and attempts. Switching views preserves your pane focus.
+
+To enable the view, put `project-view.toml` next to the local client's `config.toml`. If you set `HERDR_CONFIG_PATH`, put the file next to that config instead. Register one Project served by a schema 1 `goal-driven-agent` adapter on its Supervisor host.
+
+```toml
+target = "operator@supervisor-host"
+executable = "/home/operator/.local/bin/pi-supervisor"
+config = "/home/operator/.config/pi-supervisor/example-view.json"
+authorityId = "supervisor-home"
+epoch = "initial"
+projectId = "example-project"
+```
+
+Set `executable` and `config` to absolute paths on the Supervisor host. The executable must support `project-view --config FILE` and have Node available to the non-interactive SSH session. Use the same `authorityId`, `epoch` and `projectId` in the adapter's registered JSON config. The client uses your local SSH configuration and requires an already trusted host key and working non-interactive authentication.
+
+Herdr polls about every 15 seconds. When a read fails, Herdr shows `Stale` with the last displayed snapshot's source timestamp and keeps the snapshot in memory for up to 24 hours. Removing or changing the registration clears that cache when the client next checks the file. Task and Worker statuses come from the Supervisor's records. A Worker attempt marked unverified has no verified pane target.
+
 ## Notifications
 
 Herdr can notify you when a background agent finishes or needs input:
