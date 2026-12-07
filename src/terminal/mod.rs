@@ -9,7 +9,7 @@ mod runtime_registry;
 pub mod state;
 mod title;
 
-pub(crate) use factory::{TerminalCommand, TerminalFactory};
+pub(crate) use factory::{attach_verified_execution, TerminalCommand, TerminalFactory};
 pub(crate) use hc::{PINNED_AT_LABEL, PINNED_LABEL, PIN_TOKEN, SEEN_LABEL, SHARED_TOKENS_LABEL};
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;

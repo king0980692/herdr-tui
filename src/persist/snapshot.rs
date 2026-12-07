@@ -5,7 +5,7 @@ use ratatui::layout::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::Node;
-use crate::terminal::TerminalRuntimeRegistry;
+use crate::terminal::{TerminalRuntimeRegistry, TerminalState};
 use crate::workspace::Workspace;
 
 /// Current snapshot format version.
@@ -387,7 +387,7 @@ fn capture_tab(
             id.raw(),
             PaneSnapshot {
                 cwd,
-                hc_binding: terminal.and_then(|terminal| terminal.hc_binding.clone()),
+                hc_binding: terminal.and_then(TerminalState::saved_hc_binding),
                 label,
                 agent_name,
                 managed_agent_kind,

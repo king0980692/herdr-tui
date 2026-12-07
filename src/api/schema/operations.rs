@@ -196,6 +196,8 @@ mod tests {
             "pane.clear",
             "pane.edit_scrollback",
             "pane.focus",
+            "pane.focus_execution",
+            "pane.present_execution",
             "pane.input.set",
             "pane.pin",
             "pane.rename",

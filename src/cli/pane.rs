@@ -292,6 +292,23 @@ mod tests {
                 json!({"direction": "right"}),
             ),
             (
+                "present-execution",
+                vec![
+                    "wA",
+                    "--owner-core-id",
+                    "owner",
+                    "--terminal-address",
+                    "t1",
+                    "--holder-instance",
+                    "holder",
+                    "--program-instance",
+                    "worker",
+                ],
+                "cli:pane:present-execution",
+                "pane.present_execution",
+                json!({"workspace_id":"wA","execution":{"owner_core_id":"owner","terminal_address":"t1","holder_instance":"holder","program_instance":"worker"}}),
+            ),
+            (
                 "resize",
                 vec!["--direction", "up"],
                 "cli:pane:resize",

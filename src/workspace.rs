@@ -367,6 +367,7 @@ impl Workspace {
             render_dirty,
             binding,
             factory,
+            None,
         )?;
         let workspace = Self::with_first_tab(
             generate_workspace_id(),
@@ -567,6 +568,7 @@ impl Workspace {
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
         binding: &crate::hc::state::TerminalBinding,
         factory: &crate::terminal::TerminalFactory,
+        execution: Option<&crate::api::schema::TerminalExecution>,
     ) -> std::io::Result<(usize, TerminalState, TerminalRuntime)> {
         let Some(tab) = self.active_tab() else {
             return Err(std::io::Error::other("workspace has no tab"));
@@ -589,6 +591,7 @@ impl Workspace {
             render_dirty,
             binding,
             factory,
+            execution,
         )?;
         self.next_public_tab_number += 1;
         let pane_number = self.next_public_pane_number;

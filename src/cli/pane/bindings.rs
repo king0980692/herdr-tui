@@ -450,6 +450,13 @@ macro_rules! leaf {
     };
 }
 
+const EXECUTION_OPTIONS: [&str; 4] = [
+    "owner-core-id",
+    "terminal-address",
+    "holder-instance",
+    "program-instance",
+];
+
 pub(super) const LEAVES: &[Leaf] = &[
     leaf!(
         "list",
@@ -555,6 +562,38 @@ pub(super) const LEAVES: &[Leaf] = &[
         PaneFocusProjection,
         PaneFocusDirection
     ),
+    Leaf {
+        name: "present-execution",
+        about: "Present an existing hc execution in a workspace",
+        id: "cli:pane:present-execution",
+        output: Output::Json,
+        arguments: || {
+            let mut args = vec![clap::Arg::new("workspace_id")
+                .value_name("WORKSPACE_ID")
+                .required(true)];
+            args.extend(
+                EXECUTION_OPTIONS.map(|flag| clap::Arg::new(flag).long(flag).required(true)),
+            );
+            args
+        },
+        method: |matches| {
+            let required = |name| {
+                matches
+                    .get_one::<String>(name)
+                    .cloned()
+                    .ok_or_else(|| ParseError::Usage(format!("missing required {name}")))
+            };
+            Ok(Method::PanePresentExecution(PanePresentExecutionParams {
+                workspace_id: required("workspace_id")?,
+                execution: TerminalExecution {
+                    owner_core_id: required("owner-core-id")?,
+                    terminal_address: required("terminal-address")?,
+                    holder_instance: required("holder-instance")?,
+                    program_instance: required("program-instance")?,
+                },
+            }))
+        },
+    },
     leaf!(
         "resize",
         "Resize a pane split",

@@ -53,6 +53,7 @@ pub(super) struct HcIo {
     task: tokio::task::AbortHandle,
     executor: tokio::runtime::Handle,
     event_gate: Arc<AtomicBool>,
+    viewer_only: bool,
 }
 
 struct ConnectionGuard {
@@ -117,11 +118,20 @@ impl HcIo {
             task: task.abort_handle(),
             executor: tokio::runtime::Handle::current(),
             event_gate,
+            viewer_only: false,
         }
     }
 
     pub(super) fn executor(&self) -> tokio::runtime::Handle {
         self.executor.clone()
+    }
+
+    pub(super) fn matches_source(&self, client: &api::Client, binding: &TerminalBinding) -> bool {
+        let snapshot = self.updates.borrow();
+        Arc::ptr_eq(&self.client.hello, &client.hello)
+            && snapshot.connected
+            && snapshot.attached
+            && snapshot.binding == *binding
     }
 
     pub(super) fn snapshot(&self) -> RuntimeSnapshot {
@@ -157,7 +167,14 @@ impl HcIo {
         Ok(())
     }
 
+    pub(super) fn mark_viewer_only(&mut self) {
+        self.viewer_only = true;
+    }
+
     pub(super) fn request_terminate(&self) {
+        if self.viewer_only {
+            return;
+        }
         let client = self.client.clone();
         let address = self.updates.borrow().binding.address.clone();
         // Explicit synchronous close keeps its kill RPC on the source executor after detach.
@@ -599,6 +616,20 @@ impl PaneRuntime {
             PaneRuntimeIo::Hc(io) => Some(io.executor()),
             _ => None,
         }
+    }
+
+    pub(crate) fn mark_hc_viewer_only(&mut self) {
+        if let PaneRuntimeIo::Hc(io) = &mut self.io {
+            io.mark_viewer_only();
+        }
+    }
+
+    pub(crate) fn hc_matches_source(
+        &self,
+        client: &api::Client,
+        binding: &TerminalBinding,
+    ) -> bool {
+        matches!(&self.io, PaneRuntimeIo::Hc(io) if io.matches_source(client, binding))
     }
 
     pub(crate) fn hc_snapshot(&self) -> Option<RuntimeSnapshot> {

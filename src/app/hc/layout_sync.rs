@@ -230,7 +230,11 @@ impl App {
     }
 
     fn shared_address(&self, terminal: &crate::terminal::TerminalId, core: &str) -> Option<String> {
-        let binding = self.state.terminals.get(terminal)?.hc_binding.as_ref()?;
+        let terminal = self.state.terminals.get(terminal)?;
+        if terminal.hc_viewer_execution.is_some() {
+            return None;
+        }
+        let binding = terminal.hc_binding.as_ref()?;
         (binding["core_id"].as_str()? == core)
             .then(|| binding["address"].as_str().map(str::to_owned))?
     }
@@ -241,7 +245,9 @@ impl App {
             .iter()
             // This viewer's own panes (a plugin's sidebar) are no programs of
             // the shared layout.
-            .filter(|(_, terminal)| !terminal.is_hc_hidden())
+            .filter(|(_, terminal)| {
+                !terminal.is_hc_hidden() && terminal.hc_viewer_execution.is_none()
+            })
             .filter_map(|(id, terminal)| {
                 let binding = terminal.hc_binding.as_ref()?;
                 (binding["core_id"].as_str()? == core)
@@ -419,6 +425,15 @@ impl App {
                 self.layout_sync.reported = None;
                 let existing: HashSet<String> = existing.into_iter().collect();
                 let mut left: HashSet<String> = live.into_iter().collect();
+                if let Some(core) = self.shared_core() {
+                    for terminal in self.state.terminals.values() {
+                        if let Some(execution) = &terminal.hc_viewer_execution {
+                            if execution.owner_core_id == core {
+                                left.remove(&execution.terminal_address);
+                            }
+                        }
+                    }
+                }
                 let view = shown_spaces(&document, |address| left.remove(address));
                 if self.layout_sync.base.is_none() && !self.layout_sync.backed_up {
                     self.layout_sync.backed_up = true;
@@ -910,6 +925,7 @@ impl App {
             appearance,
             &Self::binding(core, &first),
             &self.terminal_factory,
+            None,
         ) {
             Ok((tab_idx, terminal, runtime)) => {
                 let number = workspace.tabs[tab_idx].number;
@@ -1041,6 +1057,7 @@ impl App {
                 events.clone(),
                 notify.clone(),
                 dirty.clone(),
+                None,
             ) {
                 Ok(runtime) => {
                     let id = crate::terminal::TerminalId::alloc();

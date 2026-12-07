@@ -7,6 +7,10 @@ pub(super) fn focus_result_matches(
 ) -> bool {
     match (focus, result) {
         (
+            Some(crate::client::shell::ClientEndpointFocusTarget::Execution(_)),
+            crate::api::schema::ResponseResult::PaneInfo { pane },
+        ) => pane.focused && !pane.pane_id.is_empty(),
+        (
             Some(crate::client::shell::ClientEndpointFocusTarget::Pane(expected)),
             crate::api::schema::ResponseResult::PaneInfo { pane },
         ) => pane.focused && &pane.pane_id == expected,
@@ -193,6 +197,9 @@ pub(super) fn focus_request(
             crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
                 workspace_id: workspace_id.clone(),
             })
+        }
+        crate::client::shell::ClientEndpointFocusTarget::Execution(execution) => {
+            crate::api::schema::Method::PaneFocusExecution(execution.clone())
         }
         crate::client::shell::ClientEndpointFocusTarget::Pane(pane_id) => {
             crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget {

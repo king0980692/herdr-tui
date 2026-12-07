@@ -62,11 +62,10 @@ impl App {
     ) -> std::io::Result<()> {
         let ids: std::collections::HashSet<_> = ids.into_iter().collect();
         for id in ids {
-            let Some(terminal) = self
-                .state
-                .terminals
-                .get(&id)
-                .filter(|terminal| terminal.hc_authority)
+            let Some(terminal) =
+                self.state.terminals.get(&id).filter(|terminal| {
+                    terminal.hc_authority && terminal.hc_viewer_execution.is_none()
+                })
             else {
                 continue;
             };
@@ -127,6 +126,9 @@ impl App {
         let address = |pane| {
             let workspace = self.state.workspaces.get(ws_idx)?;
             let terminal = self.state.terminals.get(workspace.terminal_id(pane)?)?;
+            if terminal.hc_viewer_execution.is_some() {
+                return None;
+            }
             terminal.hc_binding.as_ref()?["address"]
                 .as_str()
                 .map(str::to_owned)
@@ -184,7 +186,7 @@ impl App {
         }) {
             return (false, Vec::new());
         }
-        if crate::hc_entry::ENABLED {
+        if crate::hc_entry::ENABLED && terminal.hc_viewer_execution.is_none() {
             if let Some(labels) = snapshot.terminal.facts.get("labels") {
                 self.learn_hc_placement(&terminal_id, labels);
             }

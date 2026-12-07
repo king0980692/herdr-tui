@@ -6,6 +6,7 @@ mod component_settings;
 mod env;
 mod integrations;
 mod layouts;
+mod pane_execution;
 mod panes;
 pub(crate) mod plugins;
 pub(super) mod responses;
@@ -1498,6 +1499,12 @@ impl App {
             Method::PaneCurrent(params) => return self.handle_pane_current(request.id, params),
             Method::PaneGet(target) => return self.handle_pane_get(request.id, target),
             Method::PaneFocus(target) => return self.handle_pane_focus(request.id, target),
+            Method::PaneFocusExecution(execution) => {
+                return self.handle_pane_focus_execution(request.id, execution);
+            }
+            Method::PanePresentExecution(params) => {
+                return self.handle_pane_present_execution(request.id, params);
+            }
             Method::PaneInputSet(params) => return self.handle_pane_input_set(request.id, params),
             Method::PanePin(params) => return self.handle_pane_pin(request.id, params),
             Method::PaneLinkResolve(params) => {

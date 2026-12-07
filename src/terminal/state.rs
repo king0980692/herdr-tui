@@ -133,6 +133,8 @@ pub struct TerminalState {
     pub hc_binding: Option<serde_json::Value>,
     pub(crate) hc_snapshot: Option<crate::hc::state::RuntimeSnapshot>,
     pub(crate) hc_authority: bool,
+    /// hc supplies facts for this view, but the view has no authority to terminate it.
+    pub(crate) hc_viewer_execution: Option<crate::api::schema::TerminalExecution>,
     pub detected_agent: Option<Agent>,
     pub fallback_state: AgentState,
     fallback_visible_blocker: bool,
@@ -176,6 +178,7 @@ impl TerminalState {
             hc_binding: None,
             hc_snapshot: None,
             hc_authority: false,
+            hc_viewer_execution: None,
             detected_agent: None,
             fallback_state: AgentState::Unknown,
             fallback_visible_blocker: false,

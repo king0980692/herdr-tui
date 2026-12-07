@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::schema::TerminalExecution;
 use crate::client::project_source::{SourceView, Worker};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
@@ -14,6 +15,7 @@ pub(super) struct ProjectsSidebar {
     pub(super) open: bool,
     source: SourceView,
     rows: Vec<(String, Option<Fold>)>,
+    worker_targets: HashMap<usize, TerminalExecution>,
     stale_label: String,
     project_folded: bool,
     supervisor_folded: bool,
@@ -31,18 +33,29 @@ fn display(text: &str) -> String {
     }).collect()
 }
 
-fn worker_row(worker: &Worker) -> String {
+fn branch(last: bool) -> &'static str {
+    if last {
+        "└─ "
+    } else {
+        "├─ "
+    }
+}
+
+fn worker_row(worker: &Worker, indent: &str, last: bool) -> String {
     let (marker, status) = match (worker.state.as_str(), worker.outcome.as_deref()) {
         ("historical", Some("done")) => ("✓", "done · historical"),
         ("historical", Some("failed")) => ("×", "failed · historical"),
         ("historical", _) => ("·", "historical"),
+        ("live", _) => ("●", worker.live_status.as_deref().unwrap_or("live")),
         ("unverified", _) => ("?", "unverified"),
         _ => ("–", "unavailable"),
     };
     let machine = worker.machine.as_deref().map(display).unwrap_or_default();
     format!(
-        "    {marker} #{} {machine} · {status}",
-        worker.attempt_number
+        "{indent}{}{marker} #{} {machine} · {}",
+        branch(last),
+        worker.attempt_number,
+        display(status)
     )
 }
 
@@ -74,6 +87,8 @@ impl ProjectsSidebar {
 
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        self.worker_targets.clear();
+        let live = matches!(self.source, SourceView::Online(_));
         let Some(snapshot) = self.source.snapshot() else {
             return;
         };
@@ -93,7 +108,7 @@ impl ProjectsSidebar {
             let supervisor_marker = if self.supervisor_folded { '▸' } else { '▾' };
             self.rows.push((
                 format!(
-                    "  {supervisor_marker} {} · Supervisor",
+                    " └─ {supervisor_marker} {} · Supervisor",
                     display(&project.supervisor.name)
                 ),
                 Some(Fold::Supervisor),
@@ -105,7 +120,14 @@ impl ProjectsSidebar {
             for worker in &project.workers {
                 workers.entry(&worker.task_id).or_default().push(worker);
             }
-            for task in &project.tasks {
+            let has_previous_tasks = workers.len()
+                > project
+                    .tasks
+                    .iter()
+                    .filter(|task| workers.contains_key(task.task_id.as_str()))
+                    .count();
+            for (index, task) in project.tasks.iter().enumerate() {
+                let last = index + 1 == project.tasks.len() && !has_previous_tasks;
                 let marker = match task.state.as_str() {
                     "done" => '✓',
                     "failed" => '×',
@@ -114,23 +136,46 @@ impl ProjectsSidebar {
                 };
                 self.rows.push((
                     format!(
-                        "   {marker} {} · {}",
+                        "    {}{marker} {} · {}",
+                        branch(last),
                         display(&task.name),
                         display(&task.state)
                     ),
                     None,
                 ));
-                for worker in workers.remove(task.task_id.as_str()).into_iter().flatten() {
-                    self.rows.push((worker_row(worker), None));
+                if let Some(attempts) = workers.remove(task.task_id.as_str()) {
+                    let indent = if last { "       " } else { "    │  " };
+                    for (index, worker) in attempts.iter().enumerate() {
+                        if live && worker.state == "live" {
+                            if let Some(execution) = &worker.execution {
+                                self.worker_targets
+                                    .insert(self.rows.len(), execution.clone());
+                            }
+                        }
+                        self.rows.push((
+                            worker_row(worker, indent, index + 1 == attempts.len()),
+                            None,
+                        ));
+                    }
                 }
             }
             if !workers.is_empty() {
-                self.rows.push(("   Previous tasks".into(), None));
-                for worker in &project.workers {
-                    if workers.contains_key(worker.task_id.as_str()) {
-                        self.rows
-                            .push((format!("{} · {}", worker_row(worker), worker.task_id), None));
+                self.rows.push(("    └─ Previous tasks".into(), None));
+                let mut previous = project
+                    .workers
+                    .iter()
+                    .filter(|worker| workers.contains_key(worker.task_id.as_str()))
+                    .peekable();
+                while let Some(worker) = previous.next() {
+                    if live && worker.state == "live" {
+                        if let Some(execution) = &worker.execution {
+                            self.worker_targets
+                                .insert(self.rows.len(), execution.clone());
+                        }
                     }
+                    let text = worker_row(worker, "       ", previous.peek().is_none());
+                    self.rows
+                        .push((format!("{text} · {}", worker.task_id), None));
                 }
             }
         }
@@ -259,9 +304,8 @@ pub(super) fn render_sidebar(
             0
         };
         hits.project_body = body;
-        hits.project_max_scroll =
-            (state.projects.rows.len() + usize::from(has_others) + other_count)
-                .saturating_sub(usize::from(body.height));
+        let row_count = state.projects.rows.len() + usize::from(has_others) + other_count;
+        hits.project_max_scroll = row_count.saturating_sub(usize::from(body.height));
         let start = state.projects.scroll.min(hits.project_max_scroll);
         let rows = state
             .projects
@@ -269,7 +313,7 @@ pub(super) fn render_sidebar(
             .iter()
             .map(|(text, fold)| (text.as_str(), None, *fold))
             .chain(has_others.then_some((others_heading, None, Some(Fold::Others))))
-            .chain(show_others.then_some(("  No verified Project link", None, None)))
+            .chain(show_others.then_some(("    No verified Project link", None, None)))
             .chain(
                 sources
                     .filter(|_| show_others)
@@ -279,31 +323,52 @@ pub(super) fn render_sidebar(
                             .map(move |workspace| (workspace.label.as_str(), Some(machine), None))
                     }),
             );
-        for (offset, (text, machine, fold)) in rows.skip(start).take(body.height.into()).enumerate()
+        for (index, (text, machine, fold)) in rows.enumerate().skip(start).take(body.height.into())
         {
-            let y = body.y + offset as u16;
+            let y = body.y + (index - start) as u16;
             let other;
             let text = if let Some(machine) = machine {
-                other = format!("   {} · {}", display(text), display(machine));
+                other = format!(
+                    " {}{} · {}",
+                    branch(index + 1 == row_count),
+                    display(text),
+                    display(machine)
+                );
                 &other
             } else {
                 text
             };
-            render::put_text(
-                buffer,
-                body.x,
-                y,
-                body.width,
-                text,
-                Style::default().fg(if fold.is_some() {
-                    palette.accent
-                } else {
-                    palette.text
-                }),
-            );
+            let clipped;
+            let text = if render::display_width(text) > body.width {
+                clipped = crate::ui::truncate_end(text, usize::from(body.width));
+                clipped.as_str()
+            } else {
+                text
+            };
+            let worker_target = state
+                .projects
+                .worker_targets
+                .get(&index)
+                .and_then(|execution| {
+                    execution_endpoint(state.endpoints, execution)
+                        .map(|endpoint| (endpoint, execution))
+                });
+            let style = if fold.is_some() {
+                Style::default().fg(palette.accent)
+            } else if worker_target.is_some() {
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(palette.text)
+            };
+            render::put_text(buffer, body.x, y, body.width, text, style);
+            let hit = Rect::new(body.x, y, body.width, 1);
             if let Some(fold) = fold {
-                hits.project_folds
-                    .push((Rect::new(body.x, y, body.width, 1), fold));
+                hits.project_folds.push((hit, fold));
+            } else if let Some((endpoint, execution)) = worker_target {
+                hits.project_workers
+                    .push((hit, endpoint.clone(), execution.clone()));
             }
         }
     }
@@ -363,6 +428,23 @@ pub(super) fn render_sidebar(
     );
 }
 
+fn execution_endpoint<'a>(
+    endpoints: &'a [ClientShellEndpoint],
+    execution: &TerminalExecution,
+) -> Option<&'a ClientEndpointId> {
+    let available = |endpoint: &&ClientShellEndpoint| {
+        endpoint.status == ClientEndpointStatus::Online
+            && endpoint
+                .methods
+                .as_ref()
+                .is_some_and(|methods| methods.contains("pane.focus_execution"))
+    };
+    endpoints.iter().filter(available).find(|endpoint| {
+        matches!(&endpoint.endpoint_id, ClientEndpointId::Hc(key) if key.core_id == execution.owner_core_id)
+    }).or_else(|| endpoints.iter().filter(available).find(|endpoint| endpoint.endpoint_id.is_local()))
+      .map(|endpoint| &endpoint.endpoint_id)
+}
+
 impl ClientShellState {
     pub(in crate::client) fn update_project_source(&mut self, source: SourceView) -> bool {
         self.projects.update(source);
@@ -411,6 +493,27 @@ impl ClientShellState {
                 {
                     self.projects.toggle_fold(*fold);
                     outcome.repaint = true;
+                } else if matches!(self.projects.source, SourceView::Online(_)) {
+                    if let Some((_, endpoint, execution)) = self
+                        .hits
+                        .project_workers
+                        .iter()
+                        .find(|(rect, _, execution)| {
+                            contains(*rect, point)
+                                && self
+                                    .projects
+                                    .worker_targets
+                                    .values()
+                                    .any(|target| target == execution)
+                        })
+                        .cloned()
+                    {
+                        self.focus_or_activate(
+                            endpoint,
+                            ClientEndpointFocusTarget::Execution(execution),
+                            outcome,
+                        );
+                    }
                 }
             }
             _ => return false,

@@ -25,6 +25,14 @@ impl TerminalState {
         self
     }
 
+    pub(crate) fn saved_hc_binding(&self) -> Option<Value> {
+        match &self.hc_viewer_execution {
+            // Older builds cannot restore this as a binding with termination rights.
+            Some(execution) => Some(json!({"viewer_execution": execution})),
+            None => self.hc_binding.clone(),
+        }
+    }
+
     pub(crate) fn with_runtime(mut self, runtime: &super::TerminalRuntime) -> Self {
         if let Some(snapshot) = runtime.hc_snapshot() {
             self.apply_hc_snapshot(snapshot);

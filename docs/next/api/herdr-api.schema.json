@@ -2830,6 +2830,21 @@
           ],
           "type": "object"
         },
+        "PanePresentExecutionParams": {
+          "properties": {
+            "execution": {
+              "$ref": "#/schemas/request/$defs/TerminalExecution"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id",
+            "execution"
+          ],
+          "type": "object"
+        },
         "PaneProcessInfoParams": {
           "properties": {
             "pane_id": {
@@ -4402,6 +4417,29 @@
           },
           "required": [
             "tab_id"
+          ],
+          "type": "object"
+        },
+        "TerminalExecution": {
+          "properties": {
+            "holder_instance": {
+              "type": "string"
+            },
+            "owner_core_id": {
+              "type": "string"
+            },
+            "program_instance": {
+              "type": "string"
+            },
+            "terminal_address": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "owner_core_id",
+            "terminal_address",
+            "holder_instance",
+            "program_instance"
           ],
           "type": "object"
         },
@@ -6467,6 +6505,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/RuntimeRequestParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.focus_execution",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/TerminalExecution"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.present_execution",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PanePresentExecutionParams"
             }
           },
           "required": [

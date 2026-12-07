@@ -190,6 +190,7 @@ impl Tab {
         render_dirty: Arc<RenderSignal>,
         binding: &crate::hc::state::TerminalBinding,
         factory: &crate::terminal::TerminalFactory,
+        execution: Option<&crate::api::schema::TerminalExecution>,
     ) -> std::io::Result<(Self, TerminalState, TerminalRuntime)> {
         let (layout, root_id) = TileLayout::new();
         let runtime = factory.restore(
@@ -203,13 +204,15 @@ impl Tab {
             events.clone(),
             render_notify.clone(),
             render_dirty.clone(),
+            execution,
         )?;
         let terminal_id = TerminalId::alloc();
-        let terminal = TerminalState::new(terminal_id.clone(), cwd)
+        let mut terminal = TerminalState::new(terminal_id.clone(), cwd)
             .with_hc_binding(Some(
                 serde_json::to_value(binding).map_err(std::io::Error::other)?,
             ))
             .with_runtime(&runtime);
+        terminal.hc_viewer_execution = execution.cloned();
         let mut panes = HashMap::new();
         panes.insert(root_id, PaneState::new(terminal_id));
         Ok((

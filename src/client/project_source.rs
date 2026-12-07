@@ -15,6 +15,7 @@ use tokio::io::AsyncReadExt as _;
 const MAX_REGISTRATION: usize = 16 * 1024;
 const MAX_SNAPSHOT: usize = 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub(super) struct Worker {
     pub(super) machine: Option<String>,
     pub(super) state: String,
     pub(super) outcome: Option<String>,
+    pub(super) execution: Option<crate::api::schema::TerminalExecution>,
+    pub(super) live_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -294,9 +297,21 @@ pub(super) fn watch(
                     break;
                 }
             }
+            let delay = if previous.snapshot().is_some_and(|snapshot| {
+                snapshot.projects.iter().any(|project| {
+                    project
+                        .workers
+                        .iter()
+                        .any(|worker| worker.state == "live" && worker.execution.is_some())
+                })
+            }) {
+                LIVE_POLL_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
             tokio::select! {
                 _ = events.closed() => break,
-                _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     });

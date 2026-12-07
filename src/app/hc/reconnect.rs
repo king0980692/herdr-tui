@@ -269,12 +269,13 @@ impl App {
             let theme = self.state.host_terminal_theme;
             let appearance = self.pane_host_terminal_appearance();
             let result_id = id.clone();
+            let execution = self.state.terminals[&id].hc_viewer_execution.clone();
             let task = executor.spawn(async move {
-                let result = TerminalRuntime::attach_hc(
+                let attach = TerminalRuntime::attach_hc(
                     pane,
                     rows,
                     cols,
-                    client,
+                    client.clone(),
                     &binding.address,
                     crate::pane::REATTACH_HISTORY_LINES,
                     scrollback,
@@ -284,8 +285,13 @@ impl App {
                     notify,
                     dirty,
                     false,
-                )
-                .await;
+                );
+                let result = match &execution {
+                    Some(execution) => {
+                        crate::terminal::attach_verified_execution(&client, execution, attach).await
+                    }
+                    None => attach.await,
+                };
                 if send
                     .send(Recovered {
                         id: result_id,
