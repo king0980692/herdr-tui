@@ -619,7 +619,7 @@ fn restore_tab(
                         terminal.with_hc_binding(Some(serde_json::json!(execution.binding())));
                     terminal.hc_viewer_execution = Some(execution);
                 }
-                Ok(None) => {}
+                Ok(None) => terminal = terminal.with_hc_binding(binding.cloned()),
                 Err(_) => {
                     terminal = terminal.with_hc_binding(binding.map(
                         |raw| serde_json::json!({"viewer_execution": raw["viewer_execution"]}),
