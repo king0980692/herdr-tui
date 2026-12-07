@@ -961,7 +961,11 @@ fn hc_presentation_restart_preserves_many_panes_without_pty_transfer() {
         "fixture must cover hc's nondecimal IDs"
     );
     let rejected = support::hc::request(&api_socket, "server.live_handoff", serde_json::json!({}));
-    assert_eq!(rejected["error"]["code"], "handoff_failed");
+    assert_eq!(rejected["error"]["code"], "handoff_failed", "{rejected}");
+    assert_eq!(
+        rejected["error"]["message"],
+        "hc attachments must reconnect, not transfer PTY ownership"
+    );
     assert_eq!(
         identities(),
         programs,

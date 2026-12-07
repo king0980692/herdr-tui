@@ -79,13 +79,14 @@ pub fn unregister_spawned_herdr_pid(pid: Option<u32>) {
 pub fn register_runtime_dir(path: &Path) {
     ensure_cleanup_hooks();
 
-    let _ = fs::create_dir_all(path);
-    let _ = fs::write(
-        path.join(RUNTIME_OWNER_MARKER),
-        std::process::id().to_string(),
-    );
-
     let mut runtime_dirs = runtime_dir_registry_lock();
+    fs::create_dir_all(path).expect("create test runtime directory");
+    let owner = std::process::id();
+    let staging = path.join(format!("{RUNTIME_OWNER_MARKER}.{owner}.tmp"));
+    // Frequent hc probes re-register a live runtime. Keep its previous owner
+    // readable until the complete replacement is visible to the watchdog.
+    fs::write(&staging, owner.to_string()).expect("stage test runtime owner");
+    fs::rename(staging, path.join(RUNTIME_OWNER_MARKER)).expect("publish test runtime owner");
     runtime_dirs.insert(path.to_path_buf());
 }
 
@@ -949,6 +950,27 @@ mod tests {
             should_terminate_runtime_dir(&runtime_dir, &registered_runtime_dirs),
             "missing runtime dirs that are session-owned should be considered killable"
         );
+    }
+
+    #[test]
+    fn runtime_owner_reregistration_keeps_the_previous_marker_readable() {
+        let runtime_dir = unique_missing_runtime_dir("atomic-owner");
+        register_runtime_dir(&runtime_dir);
+        let path = runtime_dir.join(RUNTIME_OWNER_MARKER);
+        let owner = std::process::id().to_string();
+        let previous = format!("{owner}\n");
+        fs::write(&path, &previous).unwrap();
+        let mut opened = fs::File::open(&path).unwrap();
+
+        register_runtime_dir(&runtime_dir);
+        let mut read = String::new();
+        opened.read_to_string(&mut read).unwrap();
+        let replaced = fs::read_to_string(path).unwrap();
+        unregister_runtime_dir(&runtime_dir);
+        fs::remove_dir_all(runtime_dir).unwrap();
+
+        assert_eq!(read, previous);
+        assert_eq!(replaced, owner);
     }
 
     #[test]
