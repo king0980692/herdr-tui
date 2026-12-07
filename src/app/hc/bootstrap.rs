@@ -478,7 +478,7 @@ mod tests {
     fn initial_layout_follows_the_herdr_app_layout_and_keeps_every_program() {
         let labeled = |address: &str, space: &str| -> Terminal {
             serde_json::from_value(serde_json::json!({
-                "address":address,"state":"live","cwd":format!("/{address}"),
+                "address":address,"state":"live","cwd":"/source",
                 "labels":{"herdr.space":space}
             }))
             .unwrap()
@@ -494,7 +494,7 @@ mod tests {
                     ]},
                 ]}},
             ]},
-            {"id": "sp2", "name": "", "folder": "", "tabs": [
+            {"id": "sp2", "name": "Other", "folder": "", "tabs": [
                 {"id": "tb2", "name": "", "root": {"id": "tb2", "type": "row", "children": [
                     {"id": "p5", "type": "block", "content": {"terminal": "t9"}},
                 ]}},
@@ -510,6 +510,7 @@ mod tests {
                 // Not in the layout: a tab in its labeled space, else one more workspace.
                 labeled("t5", "sp1"),
                 labeled("t6", "sp-unknown"),
+                labeled("t9", "sp2"),
             ],
             &HashSet::new(),
             Some(&app),
@@ -519,10 +520,10 @@ mod tests {
         let address = |tab: &TabSnapshot, pane: u32| {
             tab.panes[&pane].hc_binding.as_ref().unwrap()["address"].clone()
         };
-        assert_eq!(snapshot.workspaces.len(), 2);
+        assert_eq!(snapshot.workspaces.len(), 3);
         let work = &snapshot.workspaces[0];
         assert_eq!(work.custom_name.as_deref(), Some("Work"));
-        assert_eq!(work.identity_cwd, PathBuf::from("/t1"));
+        assert_eq!(work.identity_cwd, PathBuf::from("/source"));
         assert_eq!(work.tabs.len(), 2);
         assert_eq!(work.tabs[0].custom_name.as_deref(), Some("main"));
         let LayoutSnapshot::Split {
@@ -557,9 +558,14 @@ mod tests {
         assert!((ratio - 0.5).abs() < 1e-6);
         assert_eq!(work.tabs[0].panes.len(), 4);
         assert_eq!(address(&work.tabs[1], 5), "t5");
-        let rest = &snapshot.workspaces[1];
+        let other = &snapshot.workspaces[1];
+        assert_eq!(other.custom_name.as_deref(), Some("Other"));
+        assert_eq!(other.identity_cwd, work.identity_cwd);
+        assert_eq!(other.tabs.len(), 1);
+        assert_eq!(address(&other.tabs[0], 1), "t9");
+        let rest = &snapshot.workspaces[2];
         assert_eq!(rest.custom_name, None);
-        assert_eq!(rest.identity_cwd, PathBuf::from("/t6"));
+        assert_eq!(rest.identity_cwd, PathBuf::from("/source"));
         assert_eq!(rest.tabs.len(), 1);
         let pane = rest.tabs[0].root_pane.unwrap();
         assert_eq!(address(&rest.tabs[0], pane), "t6");

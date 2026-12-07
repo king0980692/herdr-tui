@@ -74,6 +74,7 @@ impl App {
                     workspace.set_custom_name(label);
                     crate::logging::workspace_renamed(&workspace.id);
                 }
+                self.schedule_session_save();
                 self.emit_workspace_open_events(index);
                 encode_success(
                     id,

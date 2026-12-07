@@ -53,6 +53,19 @@ pub(super) fn programs_to_add(
         .collect()
 }
 
+fn has_shared_placement(terminal: &Terminal) -> bool {
+    [crate::hc_entry::SPACE_LABEL, crate::hc_entry::TAB_LABEL]
+        .iter()
+        .all(|label| {
+            terminal
+                .facts
+                .get("labels")
+                .and_then(|labels| labels.get(label))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+}
+
 /// The workspace a new program joins: the one opened in its folder, else
 /// the active one.
 pub(super) fn workspace_for(
@@ -72,12 +85,13 @@ impl App {
         &mut self,
         generation: u64,
         core: String,
-        terminals: Vec<Terminal>,
+        mut terminals: Vec<Terminal>,
         deferred: bool,
     ) {
         // With a shared layout, the viewer that started it places it there;
         // only a program still unplaced after a while (a shell's) is added.
-        if !deferred && self.terminal_factory.shares_herdr_app_layout() {
+        let shares_layout = self.terminal_factory.shares_herdr_app_layout();
+        if !deferred && shares_layout {
             self.terminal_factory.send_later(
                 AppEvent::HcProgramsAppeared {
                     generation,
@@ -117,6 +131,15 @@ impl App {
                 ))
             })
             .collect();
+        // The document places these programs. Adding a provisional tab can
+        // publish the wrong layout if the creating viewer's write is delayed.
+        if shares_layout {
+            let before = terminals.len();
+            terminals.retain(|terminal| !has_shared_placement(terminal));
+            if before != terminals.len() {
+                self.request_layout_sync();
+            }
+        }
         let programs = programs_to_add(
             &core,
             terminals,
@@ -209,6 +232,28 @@ mod tests {
             .collect();
         assert_eq!(addresses, [("t2", PathBuf::from("/b"))]);
         assert_eq!(added[0].0.core_id, "core");
+    }
+
+    #[test]
+    fn only_complete_placement_labels_defer_to_the_shared_layout() {
+        for (labels, expected) in [
+            (
+                serde_json::json!({"herdr.space":"sp1", "herdr.tab":"tb1"}),
+                true,
+            ),
+            (serde_json::json!({"herdr.space":"sp1"}), false),
+            (
+                serde_json::json!({"herdr.space":"sp1", "herdr.tab":""}),
+                false,
+            ),
+            (serde_json::json!({}), false),
+        ] {
+            let terminal = serde_json::from_value(serde_json::json!({
+                "address": "t1", "state": "live", "labels": labels,
+            }))
+            .unwrap();
+            assert_eq!(has_shared_placement(&terminal), expected);
+        }
     }
 
     #[test]

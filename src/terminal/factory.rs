@@ -84,8 +84,7 @@ impl TerminalFactory {
             Err(e) => Self::Unavailable(e.to_string()),
         }
     }
-    /// The core's live programs, and (herdr-hc builds) herdr.app's layout of
-    /// them when it has one. The layout is advisory: unreadable means `None`.
+    /// The core's live programs and the shared layout when this source supports it.
     pub(crate) fn initial_terminals(
         &self,
     ) -> io::Result<(String, Vec<crate::hc::state::Terminal>, Option<Value>)> {
@@ -97,9 +96,9 @@ impl TerminalFactory {
         };
         let source = host.state();
         let client = host.client()?;
+        let shares_layout = self.shares_herdr_app_layout();
         let reply = host.block_on(client.call("terminal.list", json!({"all":false})))?;
-        let layout = if crate::hc_entry::ENABLED
-            && !host.saved
+        let layout = if self.discovers_existing_programs()
             && client.hello.methods.contains("doc.get")
         {
             match host.block_on(client.call(
@@ -107,6 +106,7 @@ impl TerminalFactory {
                 json!({ "name": crate::hc_entry::app_layout::DOCUMENT }),
             )) {
                 Ok(reply) => Some(reply["value"].clone()).filter(|value| !value.is_null()),
+                Err(error) if shares_layout => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, "herdr.app layout unavailable; programs open as tabs");
                     None

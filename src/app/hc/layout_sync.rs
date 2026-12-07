@@ -341,10 +341,15 @@ impl App {
 
     /// Starts a round now, or right after the one running.
     pub(crate) fn request_layout_sync(&mut self) {
-        if !self.terminal_factory.shares_herdr_app_layout()
-            || self.hc_recovery.initial_inventory_due.is_some()
-        {
+        if !self.terminal_factory.shares_herdr_app_layout() {
             return;
+        }
+        if self.hc_recovery.initial_inventory_due.is_some() {
+            if self.state.workspaces.is_empty() {
+                return;
+            }
+            // An explicit create can populate the session before the empty-core retry.
+            self.hc_recovery.initial_inventory_due = None;
         }
         if self.layout_sync.in_flight {
             self.layout_sync.again = true;

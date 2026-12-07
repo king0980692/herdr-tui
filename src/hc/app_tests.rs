@@ -322,25 +322,45 @@ fn hc_app_restore_retains_malformed_binding_instead_of_falling_back_to_a_shell()
 }
 
 #[tokio::test]
-async fn shared_first_open_inventory_reads_only_and_rejects_a_source_generation_change() {
+async fn shared_first_open_inventory_reads_layout_and_rejects_a_source_generation_change() {
     for change_source in [false, true] {
-        let (client, mut server) = super::tests::test_client();
-        let (factory, source) = TerminalFactory::test_source(Some(client));
+        let (mut client, mut server) = super::tests::test_client();
+        std::sync::Arc::get_mut(&mut client.hello)
+            .unwrap()
+            .methods
+            .insert("doc.get".into());
+        let (mut factory, source) = TerminalFactory::test_source(Some(client));
+        let TerminalFactory::Hc(host) = &mut factory else {
+            panic!("expected an hc factory");
+        };
+        host.saved = true;
+        host.shared = true;
         let fetch = tokio::task::spawn_blocking(move || factory.initial_terminals());
         let request: Value =
             serde_json::from_slice(&super::tests::read_frame(&mut server).await.payload).unwrap();
         assert_eq!(request["method"], "terminal.list");
         assert_eq!(request["params"]["all"], false);
+        super::runtime_tests::reply(
+            &mut server,
+            request["id"].clone(),
+            json!({"terminals":[{"address":"t1","state":"live","cwd":"/source"}]}),
+        )
+        .await;
+        let request: Value =
+            serde_json::from_slice(&super::tests::read_frame(&mut server).await.payload).unwrap();
+        assert_eq!(request["method"], "doc.get");
+        assert_eq!(request["params"]["name"], "herdr-app");
         if change_source {
             source.send_modify(|state| {
                 state.generation += 1;
                 state.client = None;
             });
         }
+        let document = json!({"spaces": []});
         super::runtime_tests::reply(
             &mut server,
             request["id"].clone(),
-            json!({"terminals":[{"address":"t1","state":"live","cwd":"/source"}]}),
+            json!({"version": 1, "value": document}),
         )
         .await;
         let result = fetch.await.unwrap();
@@ -349,7 +369,7 @@ async fn shared_first_open_inventory_reads_only_and_rejects_a_source_generation_
         } else {
             let (owner, terminals, layout) = result.unwrap();
             assert_eq!(owner, "core-test");
-            assert!(layout.is_none());
+            assert_eq!(layout, Some(document));
             assert_eq!(terminals.len(), 1);
             assert_eq!(terminals[0].address, "t1");
         }
