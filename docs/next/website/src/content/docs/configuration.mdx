@@ -95,7 +95,7 @@ new_cwd = "follow"
 
 `new_cwd = "follow"` keeps the default behavior and inherits the source pane. When there is no source pane or workspace, Herdr starts in `$HOME`. Use `"home"` to always start in `$HOME`, `"current"` to use Herdr's process directory, or a fixed path such as `"~/Projects"`. Explicit `--cwd` values from the CLI or socket API still take precedence.
 
-A new workspace is created differently: `workspace create` without `--cwd` starts in the home of the machine that runs it, and a workspace without `--label` keeps a random adjective-noun name such as `calm-otter`.
+A new workspace is created differently. `workspace create` without `--cwd` starts in the home of the machine that runs it. Without `--label`, it starts with a random name such as `calm-otter`. The first time Herdr recognizes an agent in a pane whose working directory differs from the workspace's starting directory, it renames the workspace to that folder's name. A manual name takes precedence.
 
 ## Worktrees
 
