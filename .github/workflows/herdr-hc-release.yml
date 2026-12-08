@@ -23,7 +23,7 @@ env:
   GGT_REV: 1ca1eac8bd4ef970dbf876361d17a694b2bc9b36
   GGT_RUST_TOOLCHAIN: 1.100.1
   PROJECT_HC_BASE: d21484342a1431b018f41e753b328ad049983649 # hc 0.1.23
-  PROJECT_SUPERVISOR_REF: 53c5171c6cde8b29c49b182fc1ed248bec0b7d2d
+  PROJECT_SUPERVISOR_REF: f2e6aedd31b1adb2c051c9d7fb5b2dc4dda4ac92
 
 concurrency:
   group: herdr-hc-release-${{ github.ref }}
@@ -72,6 +72,10 @@ jobs:
         uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
         with:
           version: 0.16.0
+
+      - name: Seed pinned translate-c dependency
+        shell: bash
+        run: bash scripts/seed-zig-deps.sh
 
       - name: Checkout pinned hc test runtime
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -200,6 +204,10 @@ jobs:
         uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
         with:
           version: 0.16.0
+
+      - name: Seed pinned translate-c dependency
+        shell: bash
+        run: bash scripts/seed-zig-deps.sh
 
       - name: Install Linux build tools
         if: runner.os == 'Linux'
@@ -388,6 +396,10 @@ jobs:
         uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
         with:
           version: 0.16.0
+
+      - name: Seed pinned translate-c dependency
+        shell: bash
+        run: bash scripts/seed-zig-deps.sh
 
       - name: Remove Zig caches
         shell: pwsh

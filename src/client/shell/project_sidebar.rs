@@ -5,8 +5,8 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fold {
-    Project,
-    Supervisor,
+    Project(usize),
+    Supervisor(usize),
     Others,
 }
 
@@ -17,8 +17,8 @@ pub(super) struct ProjectsSidebar {
     rows: Vec<(String, Option<Fold>)>,
     worker_targets: HashMap<usize, TerminalExecution>,
     stale_label: String,
-    project_folded: bool,
-    supervisor_folded: bool,
+    project_folded: HashSet<String>,
+    supervisor_folded: HashSet<String>,
     show_others: bool,
     scroll: usize,
 }
@@ -57,9 +57,20 @@ impl ProjectsSidebar {
         if self.source.snapshot().map(|snapshot| snapshot.identity())
             != source.snapshot().map(|snapshot| snapshot.identity())
         {
-            self.project_folded = false;
-            self.supervisor_folded = false;
+            self.project_folded.clear();
+            self.supervisor_folded.clear();
             self.scroll = 0;
+        }
+        if let SourceView::Online(snapshot) = &source {
+            let present: HashSet<_> = snapshot
+                .projects
+                .iter()
+                .map(|p| p.project_id.as_str())
+                .collect();
+            self.project_folded
+                .retain(|id| present.contains(id.as_str()));
+            self.supervisor_folded
+                .retain(|id| present.contains(id.as_str()));
         }
         if let SourceView::Stale(snapshot) = &source {
             self.stale_label = format!(" Stale · {}", display(&snapshot.source_updated_at));
@@ -85,7 +96,7 @@ impl ProjectsSidebar {
         let SourceView::Online(snapshot) = &self.source else {
             return;
         };
-        for project in &snapshot.projects {
+        for (project_index, project) in snapshot.projects.iter().enumerate() {
             let mut workers = HashMap::<&str, Vec<(&Worker, &TerminalExecution)>>::new();
             for worker in &project.workers {
                 if worker.state == "live" {
@@ -100,27 +111,29 @@ impl ProjectsSidebar {
             if workers.is_empty() {
                 continue;
             }
-            let project_marker = if self.project_folded { '▸' } else { '▾' };
+            let project_folded = self.project_folded.contains(&project.project_id);
+            let project_marker = if project_folded { '▸' } else { '▾' };
             self.rows.push((
                 format!(
                     " {project_marker} {} · {}",
                     display(&project.name),
                     display(&project.state)
                 ),
-                Some(Fold::Project),
+                Some(Fold::Project(project_index)),
             ));
-            if self.project_folded {
+            if project_folded {
                 continue;
             }
-            let supervisor_marker = if self.supervisor_folded { '▸' } else { '▾' };
+            let supervisor_folded = self.supervisor_folded.contains(&project.project_id);
+            let supervisor_marker = if supervisor_folded { '▸' } else { '▾' };
             self.rows.push((
                 format!(
                     " └─ {supervisor_marker} {} · Supervisor",
                     display(&project.supervisor.name)
                 ),
-                Some(Fold::Supervisor),
+                Some(Fold::Supervisor(project_index)),
             ));
-            if self.supervisor_folded {
+            if supervisor_folded {
                 continue;
             }
             let tasks = project
@@ -182,15 +195,23 @@ impl ProjectsSidebar {
     }
 
     pub(super) fn toggle_fold(&mut self, fold: Fold) {
-        match fold {
-            Fold::Project => self.project_folded = !self.project_folded,
-            Fold::Supervisor => self.supervisor_folded = !self.supervisor_folded,
+        let (index, folded) = match fold {
+            Fold::Project(index) => (index, &mut self.project_folded),
+            Fold::Supervisor(index) => (index, &mut self.supervisor_folded),
             Fold::Others => {
                 self.show_others = !self.show_others;
                 return;
             }
+        };
+        let SourceView::Online(snapshot) = &self.source else {
+            return;
+        };
+        if let Some(project) = snapshot.projects.get(index) {
+            if !folded.remove(&project.project_id) {
+                folded.insert(project.project_id.clone());
+            }
+            self.rebuild_rows();
         }
-        self.rebuild_rows();
     }
 }
 

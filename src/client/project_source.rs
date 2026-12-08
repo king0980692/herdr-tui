@@ -14,6 +14,7 @@ use tokio::io::AsyncReadExt as _;
 
 const MAX_REGISTRATION: usize = 16 * 1024;
 const MAX_SNAPSHOT: usize = 1024 * 1024;
+const MAX_PROJECTS: usize = 64;
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -26,7 +27,7 @@ struct Source {
     config: String,
     authority_id: String,
     epoch: String,
-    project_id: String,
+    project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -88,12 +89,8 @@ pub(super) enum SourceView {
 }
 
 impl Snapshot {
-    pub(super) fn identity(&self) -> (&str, &str, &str) {
-        (
-            &self.authority_id,
-            &self.epoch,
-            &self.projects[0].project_id,
-        )
+    pub(super) fn identity(&self) -> (&str, &str) {
+        (&self.authority_id, &self.epoch)
     }
 }
 
@@ -136,7 +133,9 @@ fn read_source(path: &Path) -> Result<Option<Source>, ()> {
             return Err(());
         }
     }
-    if !valid_id(&source.authority_id) || !valid_id(&source.epoch) || !valid_id(&source.project_id)
+    if !valid_id(&source.authority_id)
+        || !valid_id(&source.epoch)
+        || source.project_id.as_deref().is_some_and(|id| !valid_id(id))
     {
         return Err(());
     }
@@ -156,33 +155,42 @@ fn decode(bytes: &[u8], source: &Source) -> Option<Snapshot> {
             .source_revision
             .bytes()
             .all(|b| b.is_ascii_hexdigit())
-        || snapshot.projects.len() != 1
+        || snapshot.projects.len() > MAX_PROJECTS
+        || source.project_id.as_ref().is_some_and(
+            |id| !matches!(snapshot.projects.as_slice(), [project] if project.project_id == *id),
+        )
     {
         return None;
     }
-    let project = &snapshot.projects[0];
-    if project.project_id != source.project_id
-        || !valid_id(&project.supervisor.supervisor_id)
+    let mut projects = std::collections::HashSet::new();
+    if !snapshot.projects.iter().all(|project| {
+        valid_id(&project.project_id)
+            && projects.insert(&project.project_id)
+            && valid_project(project)
+    }) {
+        return None;
+    }
+    Some(snapshot)
+}
+
+fn valid_project(project: &Project) -> bool {
+    if !valid_id(&project.supervisor.supervisor_id)
         || project.tasks.len() > 200
         || project.workers.len() > 4000
     {
-        return None;
+        return false;
     }
     let mut tasks = std::collections::HashSet::new();
     let mut attempts = std::collections::HashSet::new();
-    if !project
+    project
         .tasks
         .iter()
         .all(|task| valid_id(&task.task_id) && tasks.insert(&task.task_id))
-        || !project.workers.iter().all(|worker| {
+        && project.workers.iter().all(|worker| {
             valid_id(&worker.task_id)
                 && worker.attempt_number > 0
                 && attempts.insert((&worker.task_id, worker.attempt_number))
         })
-    {
-        return None;
-    }
-    Some(snapshot)
 }
 
 async fn fetch(source: &Source) -> Option<Snapshot> {
@@ -328,7 +336,7 @@ mod tests {
             config: "/etc/project.json".into(),
             authority_id: "mac-m1".into(),
             epoch: "pilot".into(),
-            project_id: "spooky".into(),
+            project_id: Some("spooky".into()),
         };
         let mut data = serde_json::json!({
             "schemaVersion":1, "authorityId":"mac-m1", "epoch":"pilot", "sourceRevision":"a".repeat(64),
@@ -355,5 +363,26 @@ mod tests {
         data["projects"][0]["projectId"] = serde_json::json!("other");
         assert!(decode(&data.to_string().into_bytes(), &source).is_none());
         assert!(decode(&vec![b'x'; MAX_SNAPSHOT + 1], &source).is_none());
+
+        let automatic = Source {
+            project_id: None,
+            ..source
+        };
+        let projects = data["projects"].as_array_mut().unwrap();
+        let mut second = projects[0].clone();
+        second["projectId"] = serde_json::json!("spaceship-titanic");
+        projects.push(second);
+        assert_eq!(
+            decode(&data.to_string().into_bytes(), &automatic)
+                .unwrap()
+                .projects
+                .len(),
+            2
+        );
+        data["projects"][1]["projectId"] = data["projects"][0]["projectId"].clone();
+        assert!(decode(&data.to_string().into_bytes(), &automatic).is_none());
+        data["projects"] = serde_json::json!([]);
+        let empty = decode(&data.to_string().into_bytes(), &automatic).unwrap();
+        assert_eq!(empty.identity(), ("mac-m1", "pilot"));
     }
 }

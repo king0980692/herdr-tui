@@ -102,6 +102,45 @@ fn project_view_switch_projects_and_back_without_changing_pane() {
 }
 
 #[test]
+fn project_view_folds_each_discovered_project_independently() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.compose(106, 30).expect("machine frame");
+    let switch = state.hits.project_switch;
+    assert!(click(&mut state, switch).repaint);
+    let mut data = source();
+    let projects = &mut std::sync::Arc::get_mut(&mut data).unwrap().projects;
+    projects[0].workers[0].state = "live".into();
+    projects[0].workers[0].execution = Some(crate::api::schema::TerminalExecution {
+        owner_core_id: "core".into(),
+        terminal_address: "t1".into(),
+        holder_instance: "holder".into(),
+        program_instance: "program".into(),
+    });
+    let mut second = projects[0].clone();
+    second.project_id = "spaceship-titanic".into();
+    second.name = "Spaceship Titanic".into();
+    second.supervisor.name = "Ship Supervisor".into();
+    projects.push(second);
+    state.update_project_source(SourceView::Online(data.clone()));
+    state.compose(106, 30).expect("discovered projects");
+    let first = state.hits.project_folds[0].0;
+    assert!(click(&mut state, first).repaint);
+    let frame = frame_rows(&state.compose(106, 30).expect("one folded project")).join("\n");
+    assert!(frame.contains("▸ Spooky") && !frame.contains("Supervisor One"));
+    assert!(
+        frame.contains("▾ Spaceship Titanic") && frame.contains("Ship Supervisor"),
+        "{frame}"
+    );
+    let mut empty = (*data).clone();
+    empty.projects.clear();
+    state.update_project_source(SourceView::Online(std::sync::Arc::new(empty)));
+    let frame = frame_rows(&state.compose(106, 30).expect("empty catalog")).join("\n");
+    assert!(frame.contains("No live Workers") && !frame.contains("Spaceship Titanic"));
+}
+
+#[test]
 fn project_view_only_clicks_a_verified_live_execution() {
     use crate::api::schema::{Method, TerminalExecution};
 
