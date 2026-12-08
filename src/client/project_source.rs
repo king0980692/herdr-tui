@@ -73,7 +73,6 @@ pub(super) struct Worker {
     pub(super) attempt_number: u64,
     pub(super) machine: Option<String>,
     pub(super) state: String,
-    pub(super) outcome: Option<String>,
     pub(super) execution: Option<crate::api::schema::TerminalExecution>,
     pub(super) live_status: Option<String>,
 }
