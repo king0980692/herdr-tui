@@ -419,6 +419,195 @@ def magpie(apply, maintenance, gateway):
     return f'shared gateway reachable on local port {gateway}; credentials unchanged'
 
 
+def companion_download(release, name, directory):
+    asset = next(item for item in release['assets'] if item['name'] == name)
+    digest = asset_digest(release, name)
+    size = asset.get('size')
+    if type(size) is not int or not 0 < size <= 64 * 1024 * 1024:
+        raise Held(f'invalid archive size for {name}')
+    archive = directory / name
+    url = f"https://github.com/king0980692/herdr-tui/releases/download/{release['tag_name']}/{name}"
+    hashed = hashlib.sha256()
+    total = 0
+    with urllib.request.urlopen(url, timeout=45) as src, archive.open('xb') as out:
+        for chunk in iter(lambda: src.read(1024 * 1024), b''):
+            total += len(chunk)
+            if total > size:
+                raise Held(f'{name} exceeded its published size')
+            hashed.update(chunk)
+            out.write(chunk)
+    if total != size or hashed.hexdigest() != digest:
+        raise Held(f'{name} checksum failed')
+    return archive
+
+
+def companion_archive(release, name, directory):
+    archive = companion_download(release, name, directory)
+    unpack = directory / 'unpack'
+    unpack.mkdir()
+    expanded = 0
+    try:
+        with tarfile.open(archive, 'r:gz') as tar:
+            for item in tar:
+                rel = PurePosixPath(item.name)
+                expanded += item.size
+                if (rel.is_absolute() or '..' in rel.parts or not (item.isdir() or item.isfile())
+                        or expanded > 192 * 1024 * 1024):
+                    raise Held(f'unsupported archive entry in {name}')
+                path = unpack.joinpath(*rel.parts)
+                if item.isdir():
+                    path.mkdir(parents=True, exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(item) as src, path.open('xb') as out:
+                        shutil.copyfileobj(src, out)
+                    path.chmod(0o755 if item.mode & 0o111 else 0o644)
+    except tarfile.TarError as error:
+        raise Held(f'invalid archive: {name}') from error
+    return unpack
+
+
+def core_identity_available(exe):
+    probe = subprocess.run([str(exe), 'identity', '--json', 'herdr-stack-identity-probe'], env=ENV,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+    if probe.returncode == 0:
+        return True
+    try:
+        # A missing terminal means the running Core understood terminal.identity.
+        return json.loads(probe.stdout or probe.stderr).get('error', {}).get('kind') == 'not_found'
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def project_core(apply, release):
+    platform_asset = host_asset().removeprefix('herdr-tui-')
+    name = f'herdr-project-core-{platform_asset}.tar.gz'
+    exe = BIN / 'hc'
+    if not exe.is_file() or not any(item['name'] == name for item in release['assets']):
+        return 'no enrolled hc installation or companion asset'
+    marker = STATE / 'project-core.json'
+    digest = asset_digest(release, name)
+    previous = json.loads(marker.read_text()) if marker.is_file() else {}
+    installed_digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if previous.get('archive') == digest and previous.get('binary') == installed_digest:
+        if previous.get('held'):
+            raise Held(previous['held'])
+        if core_identity_available(exe):
+            return release['tag_name'] + '; terminal.identity available'
+    if not apply:
+        return f"pending {release['tag_name']}"
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        unpack = companion_archive(release, name, Path(tmp))
+        source = unpack / 'herdr-core'
+        if platform.system() == 'Darwin':
+            bundle = unpack / 'Herdr Core.app'
+            requirement = '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"'
+            try:
+                run('/usr/bin/codesign', '--verify', '--strict', '-R', requirement, bundle)
+            except Held as error:
+                detail = 'retaining officially signed macOS hc; companion lacks the Herdr Developer ID signature'
+                publish(marker, json.dumps({'archive': digest, 'binary': installed_digest, 'held': detail}).encode())
+                raise Held(detail) from error
+            source = bundle / 'Contents/MacOS/herdr-core'
+        run(source, 'identity', '--help', timeout=8)
+        if version(run(exe, '--version').decode()) > version(run(source, '--version').decode()):
+            if not core_identity_available(exe):
+                raise Held('newer installed hc has not exposed terminal.identity')
+            return 'newer installed hc; terminal.identity available'
+        if source.read_bytes() != exe.read_bytes() or not core_identity_available(exe):
+            run(exe, 'update', '--from', source, '--json', timeout=120)
+        if not core_identity_available(exe):
+            raise Held('installed hc has not exposed terminal.identity')
+        publish(marker, json.dumps({'archive': digest, 'binary': hashlib.sha256(exe.read_bytes()).hexdigest()}).encode())
+        return f"updated {release['tag_name']}; terminal.identity available"
+
+
+def publish_link(path, target):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        link = Path(tmp) / path.name
+        link.symlink_to(target)
+        os.replace(link, path)
+
+
+def project_reader(apply, release):
+    name = 'pi-supervisor-project.tar.gz'
+    legacy = HOME / '.local/libexec/herdr-project-view/bin/pi-supervisor'
+    if not legacy.is_file() or not any(item['name'] == name for item in release['assets']):
+        return 'no enrolled Projects reader or Supervisor asset'
+    versions = STATE / 'project-readers'
+    digest = asset_digest(release, name)
+    dest = versions / digest
+    launcher = dest / 'bin/pi-supervisor'
+    if legacy.is_symlink():
+        if not legacy.resolve().is_relative_to(versions):
+            raise Held('existing Projects reader is managed elsewhere')
+        if legacy.resolve() == launcher:
+            return release['tag_name']
+    elif not verified_binary(legacy, '28ab7d9f2c7f8416fb20d275dc501dd93f39589c9c096048f3d892aac5ae6b0c'):
+        raise Held('preserving locally modified Projects reader')
+    if not apply:
+        return f"pending {release['tag_name']}"
+    if not dest.is_dir():
+        versions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=versions) as tmp:
+            unpack = companion_archive(release, name, Path(tmp))
+            help_text = run(project_node(), unpack / 'bin/pi-supervisor', '--help')
+            if b'project-view --config FILE' not in help_text:
+                raise Held('Supervisor archive has no Projects reader')
+            unpack.rename(dest)
+    if not launcher.is_file():
+        raise Held('persisted Projects reader staging is incomplete')
+    if not legacy.is_symlink():
+        publish(STATE / 'backups/project-reader.previous', legacy.read_bytes(), 0o700)
+    publish_link(legacy, launcher)
+    return f"updated {release['tag_name']}"
+
+
+def project_node():
+    node = HOME / '.local/share/mise/installs/node/22/bin/node'
+    return node if node.is_file() else 'node'
+
+
+def project_controller(apply, release):
+    name = 'pi-supervisor-deveval-bench.patch'
+    revision = '0be1a81cade1700f26ffa7bf85fcbfd69072c33d'
+    launcher = BIN / 'pi-supervisor'
+    repo = HOME / 'goal-driven-agent'
+    versions = STATE / 'project-controllers'
+    if not launcher.is_symlink() or not any(item['name'] == name for item in release['assets']):
+        return 'no enrolled benchmark Supervisor or companion asset'
+    target = launcher.resolve()
+    if target != repo / 'bin/pi-supervisor' and not target.is_relative_to(versions):
+        return 'existing Supervisor is managed separately'
+    dest = versions / asset_digest(release, name)
+    entry = dest / 'bin/pi-supervisor'
+    if target == entry and entry.is_file():
+        return release['tag_name']
+    if (run('git', '-C', repo, 'rev-parse', 'HEAD', env=GIT_ENV).decode().strip() != revision
+            or run('git', '-C', repo, 'status', '--porcelain', env=GIT_ENV).strip()):
+        raise Held('preserving benchmark Supervisor checkout with a different revision or local edits')
+    if not apply:
+        return f"pending {release['tag_name']}"
+    if not dest.is_dir():
+        versions.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=versions) as tmp:
+            stage = Path(tmp)
+            diff = companion_download(release, name, stage)
+            clone = stage / 'controller'
+            run('git', '-c', 'core.hooksPath=/dev/null', 'clone', '--local', '--no-hardlinks', '--no-checkout', repo, clone, env=GIT_ENV)
+            run('git', '-C', clone, '-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', revision, env=GIT_ENV)
+            run('git', '-C', clone, 'apply', '--check', diff, env=GIT_ENV)
+            run('git', '-C', clone, 'apply', diff, env=GIT_ENV)
+            run(project_node(), clone / 'bin/pi-supervisor', '--help')
+            for module in ('hc.mjs', 'supervisor-engine.mjs', 'herdr-workspace.mjs'):
+                run(project_node(), '--check', clone / 'src' / module)
+            clone.rename(dest)
+    if not entry.is_file():
+        raise Held('persisted Supervisor staging is incomplete')
+    publish_link(launcher, entry)
+    return f"updated {release['tag_name']}; benchmark checkout preserved"
+
+
 def install_timer(gateway):
     script = BIN / 'herdr-stack-sync'
     if Path(__file__).resolve() != script.resolve():
@@ -537,6 +726,9 @@ def main():
 
         actions = {
             'herdr-tui': herdr_action,
+            'hc': lambda: project_core(args.apply, release) if release is not None else 'release verification held',
+            'project-reader': lambda: project_reader(args.apply, release) if release is not None else 'release verification held',
+            'pi-supervisor': lambda: project_controller(args.apply, release) if release is not None else 'release verification held',
             'dotfiles': lambda: dotfiles(args.apply),
             'extensions': extension_action,
             'mise': lambda: harness(verified_apply(), 'mise', pins['mise'], [mise, 'self-update', '--yes', '--no-plugins', pins['mise']]),
