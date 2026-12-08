@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -79,6 +80,47 @@ class StackSync(unittest.TestCase):
         self.assertTrue(stack.touched(b'mise/config.toml/local', [b'mise/config.toml']))
         self.assertTrue(stack.touched(b'agents', [b'agents/new.sh']))
         self.assertFalse(stack.touched(b'mise/config.local.toml', [b'mise/config.toml']))
+
+    def test_companion_archive_checks_digest_and_rejects_link_entries(self):
+        def archive(entry):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w:gz') as tar:
+                tar.addfile(entry, io.BytesIO(b'core'))
+            return out.getvalue()
+
+        binary = tarfile.TarInfo('herdr-core')
+        binary.mode = 0o755
+        binary.size = 4
+        link = tarfile.TarInfo('link')
+        link.type = tarfile.SYMTYPE
+        link.linkname = '/somewhere'
+        for entry, checksum_ok, succeeds in ((binary, True, True), (binary, False, False), (link, True, False)):
+            data = archive(entry)
+            digest = hashlib.sha256(data).hexdigest() if checksum_ok else '0' * 64
+            name = 'herdr-project-core-linux-x86_64.tar.gz'
+            release = {'tag_name': 'herdr-hc-20261207-000000ab', 'assets': [{'name': name, 'digest': 'sha256:' + digest, 'size': len(data)}]}
+            with tempfile.TemporaryDirectory() as root, patch.object(stack.urllib.request, 'urlopen', return_value=io.BytesIO(data)):
+                if succeeds:
+                    extracted = stack.companion_archive(release, name, Path(root)) / 'herdr-core'
+                    self.assertEqual(extracted.read_bytes(), b'core')
+                    self.assertTrue(extracted.stat().st_mode & 0o111)
+                else:
+                    with self.assertRaises(stack.Held):
+                        stack.companion_archive(release, name, Path(root))
+
+    def test_macos_core_holds_unsigned_companion_without_updating(self):
+        tag = 'herdr-hc-20261207-000000ab'
+        release = {'tag_name': tag, 'assets': [{'name': 'herdr-project-core-macos-aarch64.tar.gz', 'digest': 'sha256:' + '1' * 64}]}
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / 'hc').write_bytes(b'official core')
+            with patch.multiple(stack, BIN=home, STATE=home), patch.object(stack, 'host_asset', return_value='herdr-tui-macos-aarch64'), patch.object(stack.platform, 'system', return_value='Darwin'), patch.object(stack, 'companion_archive', return_value=home), patch.object(stack, 'run', side_effect=stack.Held('invalid signature')) as run:
+                for _ in range(2):
+                    with self.assertRaisesRegex(stack.Held, 'retaining officially signed'):
+                        stack.project_core(True, release)
+                self.assertEqual((home / 'hc').read_bytes(), b'official core')
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], '/usr/bin/codesign')
 
     def test_release_pins_verify_digest_then_validate(self):
         data = json.dumps(stack.DEFAULT_PINS).encode()

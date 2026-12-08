@@ -1,0 +1,389 @@
+From 8fe3dc83b19edbb6652021ae7eb48fb8b1ccf4d3 Mon Sep 17 00:00:00 2001
+From: leon <king0980692@gmail.com>
+Date: Tue, 8 Dec 2026 10:17:10 +0800
+Subject: [PATCH] feat: retain benchmark worker launch receipts
+
+---
+ src/hc.mjs                | 48 ++++++++++++++++++--
+ src/herdr-workspace.mjs   | 29 ++++++------
+ src/supervisor-engine.mjs | 35 ++++++++------
+ test/supervisor.test.mjs  | 96 +++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 171 insertions(+), 37 deletions(-)
+
+diff --git a/src/hc.mjs b/src/hc.mjs
+index 6b3cdb0..ec368ac 100644
+--- a/src/hc.mjs
++++ b/src/hc.mjs
+@@ -3,15 +3,28 @@ import { execFile } from 'node:child_process';
+ export const LOCAL = 'local';
+ export const EXEC_MAX_SECONDS = 600;
+ 
+-function run(binary, args, { timeoutMs, input, signal } = {}) {
++export function executionIdentity(record) {
++  const ownerCoreId = record?.owner_core_id;
++  const terminalAddress = record?.terminal_address;
++  const holderInstance = record?.holder_instance;
++  const programInstance = record?.program_instance;
++  const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/u.test(value);
++  if (!valid(ownerCoreId) || !valid(holderInstance) || !valid(programInstance)
++      || typeof terminalAddress !== 'string' || !/^t[1-9][0-9bcdfghjkmnpqrstvwxyz]{0,7}$/u.test(terminalAddress)) return undefined;
++  return { owner_core_id: ownerCoreId, terminal_address: terminalAddress, holder_instance: holderInstance, program_instance: programInstance };
++}
++
++function run(binary, args, { timeoutMs, signal, input, maxBuffer = 16 * 1024 * 1024 } = {}) {
+   return new Promise((resolve, reject) => {
+-    const child = execFile(binary, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }, (error, stdout, stderr) => {
++    const child = execFile(binary, args, { timeout: timeoutMs, maxBuffer, signal }, (error, stdout, stderr) => {
+       if (error && typeof error.code !== 'number') {
+         return reject(Object.assign(new Error(`hc ${args[0]} failed: ${error.message}`), { code: 'HC_UNAVAILABLE' }));
+       }
+       resolve({ code: error ? error.code : 0, stdout, stderr });
+     });
+-    child.stdin?.end(input ?? '');
++    // The child can exit while the request is being written. Its exit and reply decide the outcome.
++    child.stdin?.on('error', () => {});
++    child.stdin?.end(input);
+   });
+ }
+ 
+@@ -25,8 +38,31 @@ function parse(result, what) {
+   return body;
+ }
+ 
++async function startRemote(binary, { machine, name, cwd, argv, labels }) {
++  const uncertain = detail => Object.assign(new Error(`Launch of ${name} on ${machine} is uncertain: ${detail}`), { code: 'HC_LAUNCH_UNCERTAIN' });
++  const params = { argv, name, cwd, on: machine, labels, no_parent: true, wait: false, die_with_parent: true, caller: `ppid:${process.pid}` };
++  const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'terminal.run', params }) + '\n';
++  const { stdout, stderr, code } = await run(binary, ['connect'], { input, timeoutMs: 120_000, maxBuffer: 1024 * 1024 })
++    .catch(error => { throw uncertain(error.message); });
++  let reply;
++  try { reply = JSON.parse(stdout); } catch { /* A launch can succeed even if its reply is lost. */ }
++  if (reply?.jsonrpc === '2.0' && reply.id === 1) {
++    if (typeof reply.result?.address === 'string' && reply.result.address && !reply.error) return reply.result;
++    const { message, data } = reply.error ?? {};
++    const kind = data?.kind;
++    if (typeof message === 'string') {
++      // Core can report a lost line, holder timeout, or persistence failure after the program starts.
++      const rejected = ['invalid_params', 'invalid_template', 'config', 'name_taken', 'not_found', 'machine_unknown', 'unknown_method'].includes(kind)
++        || (kind === 'spawn_failed' && message !== 'the holder did not answer');
++      if (rejected) throw Object.assign(new Error(`hc run: ${message}`), { code: 'HC_ERROR', kind });
++      throw uncertain(message);
++    }
++  }
++  throw uncertain(stderr.trim() || `hc connect returned no valid launch reply (exit ${code})`);
++}
++
+ // A thin, typed view of the herdr-core CLI. Every dispatch, wait and remote command goes through here.
+-export function createHc({ binary = 'hc' } = {}) {
++export function createHc({ binary = 'hc', platform = process.platform } = {}) {
+   const on = machine => (machine && machine !== LOCAL ? ['--on', machine] : []);
+   const address = (machine, value) =>
+     machine && machine !== LOCAL && !String(value).includes('/') ? `${machine}/${value}` : String(value);
+@@ -42,7 +78,9 @@ export function createHc({ binary = 'hc' } = {}) {
+       const seconds = Math.min(EXEC_MAX_SECONDS, Math.max(1, Math.ceil(timeoutMs / 1000)));
+       return run(binary, ['exec', ...on(machine), '--timeout', String(seconds), line], { timeoutMs: (seconds + 30) * 1000 });
+     },
+-    async start({ machine, name, cwd, argv, labels = {} }) {
++    async start({ machine, name, cwd, argv, labels = {}, receipt = true }) {
++      // Stock macOS hc shortens run replies. Its connect command uses the same Core and keeps the raw reply.
++      if (receipt && platform === 'darwin' && machine && machine !== LOCAL) return startRemote(binary, { machine, name, cwd, argv, labels });
+       const args = ['run', '--bg', '--no-parent', '--json', '--name', name, '--cwd', cwd, ...on(machine)];
+       for (const [key, value] of Object.entries(labels)) args.push('--label', `${key}=${value}`);
+       const started = parse(await run(binary, [...args, '--', ...argv], { timeoutMs: 120_000 }), 'run');
+diff --git a/src/herdr-workspace.mjs b/src/herdr-workspace.mjs
+index 8b4e3d6..9f46808 100644
+--- a/src/herdr-workspace.mjs
++++ b/src/herdr-workspace.mjs
+@@ -31,14 +31,18 @@ export function createWorkspaces({ hc }) {
+     const result = await hc.exec(machine.name, line, { timeoutMs: 20_000 }).catch(() => undefined);
+     return result?.code === 0 ? parse(result.stdout) : undefined;
+   };
+-  const attach = async (machine, pane, terminal) => herdr(machine, ['pane', 'run', pane, 'hc', 'attach', terminal]);
++  const present = async (machine, rootPane, { terminal, execution }) => {
++    if (!execution) return herdr(machine, ['pane', 'run', rootPane.pane_id, 'hc', 'attach', terminal]);
++    return herdr(machine, ['pane', 'present-execution', rootPane.workspace_id,
++      '--owner-core-id', execution.owner_core_id, '--terminal-address', execution.terminal_address,
++      '--holder-instance', execution.holder_instance, '--program-instance', execution.program_instance]);
++  };
+   const here = machine => ({ name: machine.name, path: machine.path });
+ 
+-  const openPlain = async (machine, { label, cwd, terminal }) => {
++  const openPlain = async (machine, { label, cwd, terminal, execution }) => {
+     const created = await herdr(machine, ['workspace', 'create', '--no-focus', '--label', label, ...(cwd ? ['--cwd', cwd] : [])]);
+-    const pane = created?.root_pane?.pane_id;
+-    if (!pane) return undefined;
+-    await attach(machine, pane, terminal);
++    if (!created?.root_pane?.pane_id) return undefined;
++    await present(machine, created.root_pane, { terminal, execution });
+     return { machine: here(machine), id: created.root_pane.workspace_id };
+   };
+ 
+@@ -58,12 +62,11 @@ export function createWorkspaces({ hc }) {
+   };
+ 
+   // Worker worktrees live at <work>/wt/<name> beside the project's checkout at <work>/repo.
+-  const openWorktree = async (machine, { project, label, worktree, terminal }) => {
++  const openWorktree = async (machine, { project, label, worktree, terminal, execution }) => {
+     const checkout = join(dirname(dirname(worktree)), 'repo');
+     const opened = await herdr(machine, ['worktree', 'open', '--cwd', checkout, '--path', worktree, '--label', label, '--no-focus']);
+-    const pane = opened?.root_pane?.pane_id;
+-    if (!pane) return undefined;
+-    await attach(machine, pane, terminal);
++    if (!opened?.root_pane?.pane_id) return undefined;
++    await present(machine, opened.root_pane, { terminal, execution });
+     // herdr names the project's workspace after the checkout folder, which is always "repo"; give it the project's name.
+     const group = (await herdr(machine, ['worktree', 'list', '--cwd', checkout]))?.source?.source_workspace_id;
+     if (group) {
+@@ -75,10 +78,10 @@ export function createWorkspaces({ hc }) {
+ 
+   return {
+     // `terminal` is the address as seen from here, e.g. leon/t7; on the worker's own machine it is just t7.
+-    async open({ machine, project, label, worktree, terminal }) {
+-      const local = terminal.replace(/^.*\//u, '');
+-      const onWorker = await openWorktree(machine, { project, label: `${project}/${label}`, worktree, terminal: machine.name === LOCAL ? terminal : local })
+-        ?? await openPlain(machine, { label: `${project}/${label}`, cwd: worktree, terminal: machine.name === LOCAL ? terminal : local });
++    async open({ machine, project, label, worktree, terminal, execution }) {
++      const target = { terminal: machine.name === LOCAL ? terminal : terminal.replace(/^.*\//u, ''), execution };
++      const onWorker = await openWorktree(machine, { project, label: `${project}/${label}`, worktree, ...target })
++        ?? await openPlain(machine, { label: `${project}/${label}`, cwd: worktree, ...target });
+       return [onWorker].filter(Boolean);
+     },
+     // Writes the plan's progress beside every project checkout that has a workspace open, once per machine.
+diff --git a/src/supervisor-engine.mjs b/src/supervisor-engine.mjs
+index a12ea0d..03f5485 100644
+--- a/src/supervisor-engine.mjs
++++ b/src/supervisor-engine.mjs
+@@ -4,7 +4,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/prom
+ import { createServer } from 'node:net';
+ import { basename, dirname, join, resolve } from 'node:path';
+ import { hash, requireThat } from './contract.mjs';
+-import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
++import { EXEC_MAX_SECONDS, LOCAL, executionIdentity } from './hc.mjs';
+ import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
+ import { DEFAULT_TIER, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
+ 
+@@ -206,14 +206,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+   const running = () => state.attempts.filter(attempt => attempt.outcome === undefined);
+   const journal = entry => appendFile(join(directory, 'journal.jsonl'), JSON.stringify({ at: now(), ...entry }) + '\n');
+ 
+-  async function save() {
++  async function save({ publish = true } = {}) {
+     const text = renderPlan(state);
+     state.planDigest = hash(text);
+     await writeFile(statePath + '.tmp', JSON.stringify(state, null, 2));
+     await rename(statePath + '.tmp', statePath);
+     await writeFile(planPath + '.tmp', text);
+     await rename(planPath + '.tmp', planPath);
+-    publishStatus();
++    if (publish) publishStatus();
+   }
+ 
+   // Time counts only while workers run, so a plan picked up days later is not already over budget.
+@@ -512,10 +512,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+       }
+       await hc.keys(started.address, rule.keys).catch(() => {});
+     }
++    const execution = executionIdentity(started.execution);
+     const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), ...(effort ? { effort } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
+-      ...(fetchFrom ? { fetchFrom } : {}), ...(sharedPath ? { shared: sharedPath } : {}) };
+-    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
+-    if (opened?.length) attempt.workspaces = opened;
++      ...(execution ? { execution } : {}), ...(fetchFrom ? { fetchFrom } : {}), ...(sharedPath ? { shared: sharedPath } : {}) };
+     state.attempts.push(attempt);
+     state.counters.dispatches++;
+     state.startedAt ??= now();
+@@ -523,7 +522,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+     row.attemptsUsed = (row.attemptsUsed ?? 0) + 1;
+     delete row.note;
+     await journal({ type: 'dispatched', ...attempt });
+-    await save();
++    await save({ publish: false });
++    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address, execution }).catch(() => []);
++    if (opened?.length) attempt.workspaces = opened;
+     return attempt;
+   }
+ 
+@@ -589,7 +590,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+     let terminal;
+     try {
+       terminal = (await hc.start({ machine: attempt.machine, name: `psv-${state.runId}-sync-${row.id.toLowerCase().replace(/[^a-z0-9_-]/gu, '-').slice(0, 12)}-a${attempt.number}`,
+-        cwd: attempt.shared, argv: ['sh', '-c', script], labels: { 'psv.project': projectKey, 'herdr-native.hidden': '1' } })).address;
++        cwd: attempt.shared, argv: ['sh', '-c', script], labels: { 'psv.project': projectKey, 'herdr-native.hidden': '1' }, receipt: false })).address;
+       const deadline = now() + SYNC_MAX_MINUTES * 60_000;
+       for (;;) {
+         const waited = await hc.wait(terminal, 540);
+@@ -751,7 +752,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+         const fixed = row.agent ?? agent;
+         const tried = [];
+         let placed = false;
+-        for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
++        dispatchChoices: for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
+           const tierTried = [];
+           for (const option of choicesOf(tier, fixed)) {
+             const label = option.agent ? `${tier} ${option.agent}` : tier;
+@@ -759,16 +760,22 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+             for (;;) {
+               const { choice, reasons } = chooseMachine(row, machines, machine, option.agent);
+               if (!choice) { tierTried.push(`${label}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
++              let attempt;
+               try {
+-                const attempt = await startAttempt(row, choice, tier, option);
+-                dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
+-                placed = true;
+-                break;
++                attempt = await startAttempt(row, choice, tier, option);
+               } catch (error) {
+                 if (error.code === 'AGENT_UNUSABLE') continue;
++                if (error.code === 'HC_LAUNCH_UNCERTAIN') {
++                  stop(`${row.id}: ${error.message}. Check the worker before resuming`);
++                  break dispatchChoices;
++                }
+                 tierTried.push(`${label}: ${error.message}`);
+                 break;
+               }
++              if (attempt.workspaces?.length) await save();
++              dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
++              placed = true;
++              break;
+             }
+             if (placed) break;
+           }
+@@ -776,7 +783,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
+           // A machine that can run one of this tier's agents but has no room yet: wait for it rather than spend a stronger tier.
+           if (placed || tierTried.some(reason => /: busy\b|GB free/u.test(reason))) break;
+         }
+-        if (!placed) skipped.push({ taskId: row.id, reason: tried.join(' | ') });
++        if (!placed) skipped.push({ taskId: row.id, reason: state.stopped?.reason ?? tried.join(' | ') });
+       }
+       await save();
+       return { dispatched, skipped, ...summary() };
+diff --git a/test/supervisor.test.mjs b/test/supervisor.test.mjs
+index a9fa820..505c9dc 100644
+--- a/test/supervisor.test.mjs
++++ b/test/supervisor.test.mjs
+@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync,
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import test from 'node:test';
+-import { createHc, LOCAL } from '../src/hc.mjs';
++import { createHc, executionIdentity, LOCAL } from '../src/hc.mjs';
+ import { parseProbe } from '../src/machines.mjs';
+ import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
+ import { createWorkspaces } from '../src/herdr-workspace.mjs';
+@@ -180,14 +180,97 @@ test('the dispatch budget stops new workers', async t => {
+   await assert.rejects(engine.dispatch(), { code: 'STOPPED' });
+ });
+ 
+-test('work in flight survives a supervisor restart', async t => {
+-  const { repo, open } = fixture(t);
++const execution = { owner_core_id: 'owner', terminal_address: 't1', holder_instance: 'holder', program_instance: 'program' };
++
++test('execution identity rejects partial or invalid receipts', () => {
++  assert.equal(executionIdentity({ ...execution, holder_instance: undefined }), undefined);
++  assert.equal(executionIdentity({ ...execution, owner_core_id: 'machine/owner' }), undefined);
++  assert.equal(executionIdentity({ ...execution, terminal_address: 'machine/t1' }), undefined);
++});
++
++test('macOS remote dispatch sends one stock hc connect request and preserves its launch reply', async t => {
++  const { root } = fixture(t);
++  const binary = join(root, 'hc');
++  const log = join(root, 'hc.jsonl');
++  writeFileSync(binary, `#!${process.execPath}
++const { appendFileSync, readFileSync } = require('node:fs');
++const args = process.argv.slice(2);
++const lines = args[0] === 'connect' ? readFileSync(0, 'utf8').trimEnd().split('\\n').map(JSON.parse) : [];
++appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, lines }) + '\\n');
++const request = lines[0];
++if (request?.params.name === 'lost') process.exit(1);
++const result = { address: 'worker-alias/t1', execution: ${JSON.stringify(execution)} };
++console.log(JSON.stringify(request ? { jsonrpc: '2.0', id: request.id, result } : result));
++`);
++  chmodSync(binary, 0o755);
++  const hc = createHc({ binary, platform: 'darwin' });
++  const launch = { machine: 'worker', name: 'test', cwd: '/work/wt/test', argv: ['/bin/sh', '-c', 'printf "%s" "$1"', 'sh', 'task\ntext'],
++    labels: { 'psv.task': 'T1', 'herdr-native.hidden': '1' } };
++  assert.deepEqual(await hc.start(launch), { address: 'worker-alias/t1', execution });
++  await assert.rejects(hc.start({ ...launch, name: 'lost' }), { code: 'HC_LAUNCH_UNCERTAIN' });
++  await hc.get('worker/t1');
++  await hc.start({ ...launch, machine: LOCAL });
++  await hc.start({ ...launch, receipt: false });
++  const calls = readFileSync(log, 'utf8').trimEnd().split('\n').map(JSON.parse);
++  assert.deepEqual(calls.map(({ args }) => args[0]), ['connect', 'connect', 'get', 'run', 'run']);
++  assert.deepEqual(calls[0], { args: ['connect'], lines: [{ jsonrpc: '2.0', id: 1, method: 'terminal.run', params: {
++    argv: launch.argv, name: launch.name, cwd: launch.cwd, on: launch.machine, labels: launch.labels,
++    no_parent: true, wait: false, die_with_parent: true, caller: `ppid:${process.pid}`,
++  } }] });
++  assert.equal(calls[1].lines.length, 1);
++});
++
++test('an uncertain launch stops dispatch without retry and survives restart', async t => {
++  const { hc, open } = fixture(t, { tiers: { medium: { choices: [{ agent: 'fake' }, { agent: 'other' }] } } });
++  let launches = 0;
++  hc.start = async () => {
++    launches++;
++    throw Object.assign(new Error('launch reply lost'), { code: 'HC_LAUNCH_UNCERTAIN' });
++  };
++  const engine = await open();
++  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2')] });
++  const result = await engine.dispatch();
++  assert.equal(launches, 1);
++  assert.deepEqual(result.dispatched, []);
++  assert.deepEqual(result.skipped.map(row => row.taskId), ['T1', 'T2']);
++  assert.match(result.stopped, /T1: launch reply lost/u);
++  assert.equal(result.budgets.dispatchesUsed, 0);
++  assert.equal(result.tasks[0].attemptsUsed, 0);
++  const restarted = await open();
++  assert.equal((await restarted.status()).stopped, result.stopped);
++  await assert.rejects(restarted.dispatch(), { code: 'STOPPED' });
++  assert.equal(launches, 1);
++});
++
++test('work in flight and its execution receipt are saved before workspace presentation and survive restart', async t => {
++  const routing = [{ machine: { name: LOCAL }, id: 'w2', checkout: '/work/p/repo', group: 'w1' }];
++  let presentation;
++  let closed;
++  const { repo, hc, open } = fixture(t, { workspaces: {
++    open: async ({ execution, terminal }) => {
++      presentation = { execution, terminal, state: readState() };
++      return routing;
++    },
++    close: async views => { closed = views; },
++  } });
++  const readState = () => JSON.parse(readFileSync(join(repo, '.pi-supervisor', 'state.json'), 'utf8'));
++  const start = hc.start.bind(hc);
++  hc.start = async args => ({ ...await start(args), execution: { ...execution, extra: 'metadata' } });
+   await (await open()).writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+   await (await open()).dispatch();
++  assert.deepEqual(presentation.execution, execution);
++  assert.equal(presentation.terminal, 't1');
++  assert.deepEqual(presentation.state.attempts[0].execution, execution);
++  assert.equal(presentation.state.attempts[0].workspaces, undefined);
++  assert.equal(presentation.state.tasks[0].status, 'running');
++  assert.equal(presentation.state.counters.dispatches, 1);
++  assert.deepEqual(readState().attempts[0].workspaces, routing);
+   const restarted = await open();
+   assert.equal((await restarted.status()).running.length, 1);
+   const collected = await restarted.collect();
+   assert.equal(collected.complete, true);
++  assert.deepEqual(closed, routing);
++  assert.deepEqual(readState().attempts[0].execution, execution);
+   assert.equal(git(repo, 'show', `${INTEGRATION}:T1.txt`), 'done');
+ });
+ 
+@@ -371,11 +454,14 @@ test('the project workspace gets one labelled status pane beside its root shell,
+     return reply({});
+   } };
+   const views = createWorkspaces({ hc });
+-  const open = label => views.open({ machine: { name: 'gx10', path: '/opt/bin' }, project: 'lice', label, worktree: `/w/p/wt/${label}`, terminal: `gx10/t${label}` });
+-  await open('a');
++  const open = (label, receipt) => views.open({ machine: { name: 'gx10', path: '/opt/bin' }, project: 'lice', label, worktree: `/w/p/wt/${label}`, terminal: `gx10/t${label}`, execution: receipt });
++  assert.deepEqual(await open('a', execution), [{ machine: { name: 'gx10', path: '/opt/bin' }, id: 'w2', checkout: '/w/p/repo', group: 'w1' }]);
+   await open('b');
+   assert.ok(lines.every(line => line.startsWith('PATH=\'/opt/bin\'; export PATH; "$(command -v herdr-native || echo herdr)" ')));
+   const used = prefix => lines.filter(line => line.includes(prefix));
++  assert.equal(used("'pane' 'present-execution' 'w2' '--owner-core-id' 'owner' '--terminal-address' 't1' '--holder-instance' 'holder' '--program-instance' 'program'").length, 1);
++  assert.equal(used("'pane' 'run' 'w2:p1' 'hc' 'attach' 'tb'").length, 1);
++  assert.equal(used("'pane' 'run' 'w2:p1' 'hc' 'attach'").length, 1);
+   assert.equal(used("'pane' 'split' 'w1:p1'").length, 1, 'split once, beside the root pane');
+   assert.equal(used("'pane' 'rename' 'w1:p2' 'psv-status'").length, 1);
+   assert.equal(used("'pane' 'run' 'w1:p2' 'exec sh -c").length, 1);
