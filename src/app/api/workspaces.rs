@@ -69,9 +69,12 @@ impl App {
                 // Every workspace keeps a name, even without one from the
                 // caller: a folder-derived name would repeat across workspaces
                 // that all start at home.
+                let name_on_agent_start = requested_label.is_none();
                 let label = requested_label.unwrap_or_else(|| self.random_workspace_name());
                 if let Some(workspace) = self.state.workspaces.get_mut(index) {
                     workspace.set_custom_name(label);
+                    workspace.name_on_agent_start =
+                        name_on_agent_start.then(|| workspace.identity_cwd.clone());
                     crate::logging::workspace_renamed(&workspace.id);
                 }
                 self.schedule_session_save();
@@ -132,26 +135,79 @@ impl App {
         let Some(index) = self.parse_workspace_id(&params.workspace_id) else {
             return workspace_not_found(id, &params.workspace_id);
         };
-        let Some(ws) = self.state.workspaces.get_mut(index) else {
+        if self.state.workspaces.get(index).is_none() {
             return workspace_not_found(id, &params.workspace_id);
-        };
-        ws.set_custom_name(params.label.clone());
-        crate::logging::workspace_renamed(&ws.id);
-        self.schedule_session_save();
-        self.emit_event(EventEnvelope {
-            event: EventKind::WorkspaceRenamed,
-            data: EventData::WorkspaceRenamed {
-                workspace_id: self.public_workspace_id(index),
-                label: params.label,
-            },
-        });
-
+        }
+        self.rename_workspace(index, params.label);
         encode_success(
             id,
             ResponseResult::WorkspaceInfo {
                 workspace: self.workspace_info(index),
             },
         )
+    }
+
+    pub(crate) fn maybe_name_workspace_for_agent(
+        &mut self,
+        index: usize,
+        pane: crate::layout::PaneId,
+    ) {
+        let Some(ws) = self.state.workspaces.get(index) else {
+            return;
+        };
+        let Some(start_cwd) = &ws.name_on_agent_start else {
+            return;
+        };
+        if ws.worktree_space().is_some() {
+            return;
+        }
+        let Some(terminal) = ws
+            .terminal_id(pane)
+            .and_then(|id| self.state.terminals.get(id))
+        else {
+            return;
+        };
+        if !terminal.cwd.is_absolute() || terminal.cwd == *start_cwd {
+            return;
+        }
+        if let Some(snapshot) = &terminal.hc_snapshot {
+            if !snapshot.connected || !snapshot.attached {
+                return;
+            }
+            if terminal.effective_agent_label().is_none()
+                && !snapshot
+                    .terminal
+                    .facts
+                    .get("foreground")
+                    .is_some_and(foreground_is_agent)
+            {
+                return;
+            }
+        } else if terminal.effective_agent_label().is_none() {
+            return;
+        }
+        let Some(name) = terminal.cwd.file_name().and_then(std::ffi::OsStr::to_str) else {
+            return;
+        };
+        if !name.chars().any(char::is_control) {
+            self.rename_workspace(index, name.to_owned());
+            self.render_dirty.request_generic();
+            self.render_notify.notify_one();
+        }
+    }
+
+    fn rename_workspace(&mut self, index: usize, label: String) {
+        let ws = &mut self.state.workspaces[index];
+        ws.set_custom_name(label.clone());
+        crate::logging::workspace_renamed(&ws.id);
+        self.schedule_session_save();
+        self.emit_event(EventEnvelope {
+            event: EventKind::WorkspaceRenamed,
+            data: EventData::WorkspaceRenamed {
+                workspace_id: self.public_workspace_id(index),
+                label,
+            },
+        });
     }
 
     pub(super) fn handle_workspace_move(
@@ -403,6 +459,35 @@ fn workspace_not_found(id: String, workspace_id: &str) -> String {
     )
 }
 
+fn foreground_is_agent(foreground: &serde_json::Value) -> bool {
+    let Some(pid) = foreground["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return false;
+    };
+    let Some(name) = foreground["name"].as_str() else {
+        return false;
+    };
+    let argv = foreground["argv"].as_array().map(|argv| {
+        argv.iter()
+            .filter_map(|arg| arg.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    let process = crate::platform::ForegroundProcess {
+        pid,
+        name: name.to_owned(),
+        argv0: argv.as_ref().and_then(|argv| argv.first().cloned()),
+        argv,
+        cmdline: None,
+    };
+    crate::detect::identify_agent_in_job(&crate::platform::ForegroundJob {
+        process_group_id: pid,
+        processes: vec![process],
+    })
+    .is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,9 +497,8 @@ mod tests {
         workspace::Workspace,
     };
 
-    // A new workspace starts in the home of the machine that owns it, so the
-    // folder of whichever pane happened to be focused never decides it, and
-    // it keeps a random name because home-derived names would all read alike.
+    // A new workspace starts at home with a temporary name. Only the first
+    // recognized agent in a different directory replaces that name.
     #[tokio::test]
     async fn workspace_create_starts_in_home_with_a_random_name() {
         use super::super::test_support::{exiting_test_command, shutdown_test_runtimes};
@@ -484,7 +568,12 @@ mod tests {
             crate::worktree::canonical_or_original(&created.identity_cwd),
             crate::worktree::canonical_or_original(&root_cwd)
         );
-        let label = created.custom_name.as_deref().expect("random name");
+        let label = created.custom_name.clone().expect("random name");
+        assert_eq!(
+            created.name_on_agent_start.as_deref(),
+            Some(created.identity_cwd.as_path())
+        );
+        let created_pane = created.focused_pane_id().unwrap();
         let (adjective, noun) = label.split_once('-').expect("adjective-noun");
         assert!(
             !adjective.is_empty()
@@ -494,8 +583,44 @@ mod tests {
                     .all(|character| character.is_ascii_lowercase() || character == '-'),
             "{label}"
         );
+        let second_folder = focused_cwd.join("nested");
+        std::fs::create_dir(&second_folder).unwrap();
+        let cwd_event = |cwd| crate::events::AppEvent::TerminalCwdReported {
+            pane_id: created_pane,
+            cwd,
+        };
+        app.handle_internal_event(cwd_event(focused_cwd.clone()));
+        assert_eq!(
+            app.state.workspaces[1].custom_name.as_deref(),
+            Some(label.as_str())
+        );
+        app.handle_internal_event(crate::events::AppEvent::AgentProcessDetected {
+            pane_id: created_pane,
+            agent: crate::detect::Agent::Codex,
+            observed_at: std::time::Instant::now(),
+        });
+        assert_eq!(
+            app.state.workspaces[1].custom_name.as_deref(),
+            focused_cwd.file_name().and_then(std::ffi::OsStr::to_str)
+        );
+        assert!(app.state.workspaces[1].name_on_agent_start.is_none());
+        app.handle_internal_event(cwd_event(second_folder));
+        assert_eq!(
+            app.state.workspaces[1].custom_name.as_deref(),
+            focused_cwd.file_name().and_then(std::ffi::OsStr::to_str)
+        );
         shutdown_test_runtimes(&mut app);
         let _ = std::fs::remove_dir_all(&focused_cwd);
+    }
+
+    #[test]
+    fn workspace_agent_naming_recognizes_wrapped_harnesses_but_not_shells() {
+        assert!(foreground_is_agent(&serde_json::json!({
+            "pid": 10, "name": "node", "argv": ["node", "/tmp/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"]
+        })));
+        assert!(!foreground_is_agent(
+            &serde_json::json!({"pid": 11, "name": "bash", "argv": ["bash"]})
+        ));
     }
 
     #[tokio::test]

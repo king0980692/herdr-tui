@@ -315,6 +315,13 @@ impl App {
                         .get("foreground")
                         .and_then(|f| f.get("cwd"))
         });
+        let foreground_changed = terminal.hc_snapshot.as_ref().is_some_and(|old| {
+            let previous = old.terminal.facts.get("foreground");
+            let next = snapshot.terminal.facts.get("foreground");
+            previous.and_then(|value| value.get("pid")) != next.and_then(|value| value.get("pid"))
+                || previous.and_then(|value| value.get("name"))
+                    != next.and_then(|value| value.get("name"))
+        });
         let previous_toast = self.state.toast.clone();
         let updates = self.state.handle_app_event(AppEvent::HcTerminalUpdated {
             terminal_id: terminal_id.clone(),
@@ -329,30 +336,35 @@ impl App {
         if changed {
             self.mark_hc_turns_seen();
         }
-        if changed {
-            if updates.is_empty() {
+        if (changed || foreground_changed) && updates.is_empty() {
+            if changed {
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     terminal.revision = terminal.revision.saturating_add(1);
                 }
-                let panes: Vec<_> = self
-                    .state
-                    .workspaces
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(ws, workspace)| {
-                        workspace.tabs.iter().flat_map(move |tab| {
-                            tab.panes
-                                .iter()
-                                .map(move |(pane, state)| (ws, *pane, &state.attached_terminal_id))
-                        })
+            }
+            let panes: Vec<_> = self
+                .state
+                .workspaces
+                .iter()
+                .enumerate()
+                .flat_map(|(ws, workspace)| {
+                    workspace.tabs.iter().flat_map(move |tab| {
+                        tab.panes
+                            .iter()
+                            .map(move |(pane, state)| (ws, *pane, &state.attached_terminal_id))
                     })
-                    .filter(|(_, _, id)| **id == terminal_id)
-                    .map(|(ws, pane, _)| (ws, pane))
-                    .collect();
-                for (ws, pane) in panes {
+                })
+                .filter(|(_, _, id)| **id == terminal_id)
+                .map(|(ws, pane, _)| (ws, pane))
+                .collect();
+            for (ws, pane) in panes {
+                self.maybe_name_workspace_for_agent(ws, pane);
+                if changed {
                     self.emit_pane_updated(ws, pane);
                 }
             }
+        }
+        if changed {
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
         }

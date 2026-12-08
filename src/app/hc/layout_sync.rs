@@ -590,6 +590,7 @@ impl App {
             let workspace = &self.state.workspaces[ws_idx];
             if !renamed_here(&space.id, &workspace.custom_name) && workspace.custom_name != name {
                 self.state.workspaces[ws_idx].custom_name = name;
+                self.state.workspaces[ws_idx].name_on_agent_start = None;
                 changed = true;
             }
             let mut order = Vec::new();

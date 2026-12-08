@@ -522,7 +522,10 @@ impl App {
             } else {
                 None
             };
-        let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
+        let terminal_cwd_reported = match &ev {
+            AppEvent::TerminalCwdReported { pane_id, .. } => Some(*pane_id),
+            _ => None,
+        };
         let previous_toast = self.state.toast.clone();
         let mut pane_updates = match ev {
             AppEvent::PaneDied { pane_id, .. } if confirmed_hc_exit => {
@@ -554,7 +557,10 @@ impl App {
             }
         }
         self.sync_full_lifecycle_authority_detection_pauses();
-        if terminal_cwd_reported {
+        if let Some(pane_id) = terminal_cwd_reported {
+            if let Some((ws_idx, _)) = self.find_pane(pane_id) {
+                self.maybe_name_workspace_for_agent(ws_idx, pane_id);
+            }
             self.request_git_identity_refresh(Instant::now());
             self.render_dirty.request_generic();
             self.render_notify.notify_one();
@@ -872,6 +878,9 @@ impl App {
     }
 
     pub(crate) fn emit_pane_state_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
+        if !update.agent_released && update.agent_label.is_some() {
+            self.maybe_name_workspace_for_agent(update.ws_idx, update.pane_id);
+        }
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
         };

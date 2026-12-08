@@ -150,6 +150,7 @@ impl WorkspaceDraft {
         WorkspaceSnapshot {
             id: None,
             custom_name: self.custom_name,
+            name_on_agent_start: None,
             identity_cwd: self.identity_cwd,
             worktree_space: None,
             public_pane_numbers: HashMap::new(),
