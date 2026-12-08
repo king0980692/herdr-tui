@@ -135,6 +135,9 @@ jobs:
       - name: Tests
         run: just ci-tests '${{ matrix.filter }}'
 
+      - name: Test the native Files dock
+        run: cargo nextest run --locked --features native-entry -E 'test(files_dock)' --status-level fail --final-status-level fail --failure-output final --success-output never
+
       - name: Check scalar libghostty with runtime safety
         if: runner.os == 'Linux'
         env:

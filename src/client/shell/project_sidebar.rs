@@ -42,17 +42,10 @@ fn branch(last: bool) -> &'static str {
 }
 
 fn worker_row(worker: &Worker, indent: &str, last: bool) -> String {
-    let (marker, status) = match (worker.state.as_str(), worker.outcome.as_deref()) {
-        ("historical", Some("done")) => ("✓", "done · historical"),
-        ("historical", Some("failed")) => ("×", "failed · historical"),
-        ("historical", _) => ("·", "historical"),
-        ("live", _) => ("●", worker.live_status.as_deref().unwrap_or("live")),
-        ("unverified", _) => ("?", "unverified"),
-        _ => ("–", "unavailable"),
-    };
+    let status = worker.live_status.as_deref().unwrap_or("live");
     let machine = worker.machine.as_deref().map(display).unwrap_or_default();
     format!(
-        "{indent}{}{marker} #{} {machine} · {}",
+        "{indent}{}● #{} {machine} · {}",
         branch(last),
         worker.attempt_number,
         display(status)
@@ -81,6 +74,7 @@ impl ProjectsSidebar {
             SourceView::Invalid => Some(" Check project-view.toml"),
             SourceView::Unavailable => Some(" Project source unavailable"),
             SourceView::Stale(_) => Some(&self.stale_label),
+            SourceView::Online(_) if self.rows.is_empty() => Some(" No live Workers"),
             SourceView::Online(_) => None,
         }
     }
@@ -88,11 +82,24 @@ impl ProjectsSidebar {
     fn rebuild_rows(&mut self) {
         self.rows.clear();
         self.worker_targets.clear();
-        let live = matches!(self.source, SourceView::Online(_));
-        let Some(snapshot) = self.source.snapshot() else {
+        let SourceView::Online(snapshot) = &self.source else {
             return;
         };
         for project in &snapshot.projects {
+            let mut workers = HashMap::<&str, Vec<(&Worker, &TerminalExecution)>>::new();
+            for worker in &project.workers {
+                if worker.state == "live" {
+                    if let Some(execution) = &worker.execution {
+                        workers
+                            .entry(&worker.task_id)
+                            .or_default()
+                            .push((worker, execution));
+                    }
+                }
+            }
+            if workers.is_empty() {
+                continue;
+            }
             let project_marker = if self.project_folded { '▸' } else { '▾' };
             self.rows.push((
                 format!(
@@ -116,18 +123,14 @@ impl ProjectsSidebar {
             if self.supervisor_folded {
                 continue;
             }
-            let mut workers = HashMap::<&str, Vec<&Worker>>::new();
-            for worker in &project.workers {
-                workers.entry(&worker.task_id).or_default().push(worker);
-            }
-            let has_previous_tasks = workers.len()
-                > project
-                    .tasks
-                    .iter()
-                    .filter(|task| workers.contains_key(task.task_id.as_str()))
-                    .count();
-            for (index, task) in project.tasks.iter().enumerate() {
-                let last = index + 1 == project.tasks.len() && !has_previous_tasks;
+            let tasks = project
+                .tasks
+                .iter()
+                .filter(|task| workers.contains_key(task.task_id.as_str()))
+                .collect::<Vec<_>>();
+            let has_ungrouped_workers = workers.len() > tasks.len();
+            for (index, task) in tasks.iter().enumerate() {
+                let last = index + 1 == tasks.len() && !has_ungrouped_workers;
                 let marker = match task.state.as_str() {
                     "done" => '✓',
                     "failed" => '×',
@@ -145,13 +148,9 @@ impl ProjectsSidebar {
                 ));
                 if let Some(attempts) = workers.remove(task.task_id.as_str()) {
                     let indent = if last { "       " } else { "    │  " };
-                    for (index, worker) in attempts.iter().enumerate() {
-                        if live && worker.state == "live" {
-                            if let Some(execution) = &worker.execution {
-                                self.worker_targets
-                                    .insert(self.rows.len(), execution.clone());
-                            }
-                        }
+                    for (index, (worker, execution)) in attempts.iter().enumerate() {
+                        self.worker_targets
+                            .insert(self.rows.len(), (*execution).clone());
                         self.rows.push((
                             worker_row(worker, indent, index + 1 == attempts.len()),
                             None,
@@ -160,20 +159,21 @@ impl ProjectsSidebar {
                 }
             }
             if !workers.is_empty() {
-                self.rows.push(("    └─ Previous tasks".into(), None));
-                let mut previous = project
+                self.rows
+                    .push(("    └─ Workers without a Task".into(), None));
+                let mut ungrouped = project
                     .workers
                     .iter()
-                    .filter(|worker| workers.contains_key(worker.task_id.as_str()))
+                    .filter_map(|worker| {
+                        (worker.state == "live" && workers.contains_key(worker.task_id.as_str()))
+                            .then_some(worker)
+                            .zip(worker.execution.as_ref())
+                    })
                     .peekable();
-                while let Some(worker) = previous.next() {
-                    if live && worker.state == "live" {
-                        if let Some(execution) = &worker.execution {
-                            self.worker_targets
-                                .insert(self.rows.len(), execution.clone());
-                        }
-                    }
-                    let text = worker_row(worker, "       ", previous.peek().is_none());
+                while let Some((worker, execution)) = ungrouped.next() {
+                    self.worker_targets
+                        .insert(self.rows.len(), execution.clone());
+                    let text = worker_row(worker, "       ", ungrouped.peek().is_none());
                     self.rows
                         .push((format!("{text} · {}", worker.task_id), None));
                 }

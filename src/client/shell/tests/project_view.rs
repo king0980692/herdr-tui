@@ -41,7 +41,18 @@ fn project_view_switch_projects_and_back_without_changing_pane() {
     let workspace_count = state.hits.workspaces.len();
     let switch = state.hits.project_switch;
     let menu = state.hits.global_launcher;
-    let data = source();
+    let mut data = source();
+    let project = &mut std::sync::Arc::get_mut(&mut data).unwrap().projects[0];
+    project.state = "active".into();
+    project.tasks[0].state = "working".into();
+    project.workers[0].state = "live".into();
+    project.workers[0].live_status = Some("working".into());
+    project.workers[0].execution = Some(crate::api::schema::TerminalExecution {
+        owner_core_id: "core".into(),
+        terminal_address: "t1".into(),
+        holder_instance: "holder".into(),
+        program_instance: "program".into(),
+    });
     assert!(frame_rows(&machine_frame)[0].contains("[View]"));
 
     let input = click(&mut state, switch);
@@ -53,12 +64,8 @@ fn project_view_switch_projects_and_back_without_changing_pane() {
     let expected_tree = [
         " ▾ Spooky",
         " └─ ▾ Supervisor One",
-        "    ├─ ✓ Train model",
-        "    │  ├─ × #1 gx10",
-        "    │  └─ ? #2 leon",
-        "    ├─ ○ Check",
-        "    └─ Previous tasks",
-        "       └─ ✓ #1 gx10",
+        "    └─ ◐ Train model",
+        "       └─ ● #1 gx10",
     ];
     for (row, prefix) in project_rows[1..].iter().zip(expected_tree) {
         assert!(row.starts_with(prefix), "expected {prefix:?} in {row:?}");
@@ -68,11 +75,12 @@ fn project_view_switch_projects_and_back_without_changing_pane() {
     assert!(state.hits.workspaces.is_empty());
     assert_eq!(state.focused_pane_id(), pane);
 
-    assert!(state.update_project_source(SourceView::Stale(data.clone())));
-    let stale = frame_rows(&state.compose(106, 30).expect("stale frame")).join("\n");
-    assert!(stale.contains("Stale") && stale.contains("Spooky"));
+    assert!(!project_rows.join("\n").contains("#2 leon"));
     let fold = state.hits.project_folds[0].0;
     assert!(click(&mut state, fold).repaint);
+    assert!(state.update_project_source(SourceView::Stale(data.clone())));
+    let stale = frame_rows(&state.compose(106, 30).expect("stale frame")).join("\n");
+    assert!(stale.contains("Stale") && !stale.contains("Spooky"));
     assert!(state.update_project_source(SourceView::Online(data)));
     let recovered = frame_rows(&state.compose(106, 30).expect("recovered frame")).join("\n");
     assert!(
@@ -80,6 +88,11 @@ fn project_view_switch_projects_and_back_without_changing_pane() {
             && !recovered.contains("Train model")
             && !recovered.contains("Stale")
     );
+
+    assert!(state.update_project_source(SourceView::Online(source())));
+    let finished =
+        frame_rows(&state.compose(106, 30).expect("completed projects frame")).join("\n");
+    assert!(finished.contains("No live Workers") && !finished.contains("Spooky"));
 
     let input = click(&mut state, switch);
     assert!(input.repaint && input.actions.is_empty() && input.requests.is_empty());
