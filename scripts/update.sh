@@ -90,55 +90,31 @@ fi
 [ "$expected" = "$actual" ] || die "$asset does not match SHA256SUMS"
 say "verified $actual"
 
-# Git Graph (git-graph-tui) for the files dock, when the release carries it.
-ggt_asset="ggt-$platform-$machine"
-ggt_expected=$(checksum "$ggt_asset")
-ggt_ok=0
-if [ -n "$ggt_expected" ] && curl -fsSL -o "$tmp/ggt" "$url/$ggt_asset"; then
-    if command -v sha256sum >/dev/null 2>&1; then
-        ggt_actual=$(sha256sum "$tmp/ggt" | awk '{print tolower($1)}')
-    else
-        ggt_actual=$(shasum -a 256 "$tmp/ggt" | awk '{print tolower($1)}')
-    fi
-    [ "$ggt_expected" = "$ggt_actual" ] || die "$ggt_asset does not match SHA256SUMS"
-    ggt_ok=1
-    say "verified $ggt_asset"
-elif [ -n "$ggt_expected" ]; then
-    say "could not download $ggt_asset; Git Graph not updated"
-fi
-
 bin="$HOME/.local/bin"
 viewer="$bin/herdr-tui"
 # Keep the install root used by existing bridge sockets, plugins and viewers.
 base="$HOME/.local/share/herdr-native/bin"
 if [ "$DRY" = 1 ]; then
     say "would install $viewer and $base/herdr-tui"
-    [ "$ggt_ok" = 0 ] || say "would install $bin/ggt and $base/ggt"
     say 'dry run; nothing changed'
     exit 0
 fi
 
 install_binary() {
     target=$1
-    src=${2:-$tmp/herdr-tui}
     [ ! -d "$target" ] || die "$target is a directory"
     mkdir -p "$(dirname "$target")"
     staged=$(mktemp "$target.XXXXXXXX")
-    if [ -f "$target" ] && [ ! -e "$target.before-$TAG" ] && ! cmp -s "$target" "$src"; then
+    if [ -f "$target" ] && [ ! -e "$target.before-$TAG" ] && ! cmp -s "$target" "$tmp/herdr-tui"; then
         cp -p "$target" "$target.before-$TAG"
     fi
-    install -m 0755 "$src" "$staged"
+    install -m 0755 "$tmp/herdr-tui" "$staged"
     mv -f "$staged" "$target"
     say "installed $target"
 }
 
 install_binary "$viewer"
 install_binary "$base/herdr-tui"
-# The files dock looks for ggt beside the herdr-tui that runs it.
-if [ "$ggt_ok" = 1 ]; then
-    install_binary "$bin/ggt" "$tmp/ggt"
-    install_binary "$base/ggt" "$tmp/ggt"
-fi
 # Existing integrations can still invoke the old executable name.
 ln -sfn herdr-tui "$base/herdr-native"
 if [ -e "$bin/herdr-native" ] || [ -L "$bin/herdr-native" ]; then
