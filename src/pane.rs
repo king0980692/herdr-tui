@@ -2360,11 +2360,50 @@ pub(crate) fn hc_launch_command(
             .collect::<io::Result<Vec<_>>>()?,
     );
     // Send explicit overrides only, never the client's inherited environment/secrets to another core.
-    let env = cmd
+    let mut env: std::collections::BTreeMap<String, String> = cmd
         .iter_extra_env_as_str()
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
+    // The bridge's socket is a path on the machine its relay runs on; the
+    // core can place the program on another of its machines, where that path
+    // does not exist. The program's machine picks the socket that is there.
+    if source_only {
+        if let Some(socket) = env
+            .get(crate::api::SOCKET_PATH_ENV_VAR)
+            .filter(|socket| socket.starts_with('/'))
+            .cloned()
+        {
+            env.remove(crate::api::SOCKET_PATH_ENV_VAR);
+            argv = routed_source_argv(&socket, argv);
+        }
+    }
     Ok((argv, env))
+}
+
+/// Runs `$@` with `HERDR_SOCKET_PATH` set to the bridge socket `$1` where it
+/// runs: that path when it is a socket there, else the same relay's name under
+/// this machine's herdr-native run directory. With neither, the program has no
+/// route back and gets none of herdr's API environment.
+const ROUTED_SOURCE_LAUNCHER: &str = r#"want=$1; shift
+for socket in "$want" "$HOME/.local/state/herdr-native/run/${want##*/}"; do
+    if [ -S "$socket" ]; then
+        export HERDR_SOCKET_PATH="$socket"
+        exec "$@"
+    fi
+done
+unset HERDR_SOCKET_PATH HERDR_ENV HERDR_WORKSPACE_ID HERDR_TAB_ID HERDR_PANE_ID
+exec "$@""#;
+
+fn routed_source_argv(socket: &str, argv: Vec<String>) -> Vec<String> {
+    let mut routed = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        ROUTED_SOURCE_LAUNCHER.to_owned(),
+        "herdr-tui-route".to_owned(),
+        socket.to_owned(),
+    ];
+    routed.extend(argv);
+    routed
 }
 
 /// True when panes launch an interactive PowerShell directly on Windows.
@@ -4349,6 +4388,68 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// A program the core places on another of its machines than the
+    /// bridge's gets that machine's socket, or none, never the relay
+    /// machine's path.
+    #[cfg(unix)]
+    #[test]
+    fn a_routed_source_program_takes_the_socket_on_its_own_machine() {
+        // Not temp_dir: macOS's is too long for a socket path.
+        let base = std::path::PathBuf::from("/tmp").join(format!(
+            "hr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let relay = base.join("relay");
+        let (here, elsewhere) = (base.join("here"), base.join("elsewhere"));
+        let run = here.join(".local/state/herdr-native/run");
+        for dir in [&relay, &run, &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let want = relay.join("core.sock");
+        let _relay = std::os::unix::net::UnixListener::bind(&want).unwrap();
+        let command = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "printf %s \"${HERDR_SOCKET_PATH-none}|${HERDR_ENV-none}|${HERDR_PANE_ID-none}\""
+                .to_owned(),
+        ];
+        let (argv, env) = hc_launch_command(
+            crate::terminal::TerminalCommand::Argv(&command, AgentDetection::Disabled),
+            &PaneLaunchEnv::from_extra(Vec::new())
+                .with_identity("w1".into(), "w1:t1".into(), "w1:p1".into())
+                .with_route(want.display().to_string()),
+            true,
+        )
+        .unwrap();
+        let run_on = |home: &std::path::Path| {
+            let output = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .envs(&env)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // On the relay's machine: its socket.
+        assert_eq!(run_on(&elsewhere), format!("{}|1|w1:p1", want.display()));
+        drop(_relay);
+        std::fs::remove_file(&want).unwrap();
+        // On another machine with the same relay running there: that one.
+        let local = run.join("core.sock");
+        let _local = std::os::unix::net::UnixListener::bind(&local).unwrap();
+        assert_eq!(run_on(&here), format!("{}|1|w1:p1", local.display()));
+        // On another machine without it: no route back at all.
+        assert_eq!(run_on(&elsewhere), "none|none|none");
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[tokio::test]
     async fn unidentified_text_cache_tracks_runtime_mutations_not_viewport_scroll() {
