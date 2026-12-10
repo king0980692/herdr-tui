@@ -548,6 +548,16 @@ fn relay_is_current(labels: &serde_json::Value, release: Option<(&str, u64)>) ->
     })
 }
 
+/// Whether a `terminal.list` entry runs on the listing core itself. A core
+/// joined to others lists their terminals too, as `machine/address`; their
+/// relays serve their own machines, never this one.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn on_this_core(terminal: &serde_json::Value) -> bool {
+    terminal["address"]
+        .as_str()
+        .is_some_and(|address| !address.is_empty() && !address.contains('/'))
+}
+
 #[cfg(all(unix, not(test)))]
 mod host {
     use super::*;
@@ -665,7 +675,7 @@ mod host {
         }
     }
 
-    /// The relay running on this core. One from a release older than
+    /// The relay running on this core (not on a machine joined to it). One from a release older than
     /// `release` (which `install` just put there) is ended: it still runs the
     /// build that was replaced. Its socket path stays, so programs there
     /// reconnect to the new one. One from a newer release stays.
@@ -679,6 +689,8 @@ mod host {
             .into_iter()
             .flatten()
             .filter(|terminal| terminal["state"] == "live")
+            // Another machine's relay is not this one's to use or end.
+            .filter(|terminal| super::on_this_core(terminal))
             .filter(|terminal| {
                 terminal["labels"][ROLE_LABEL] == ROLE_BRIDGE
                     && terminal["labels"][crate::hc_entry::HIDDEN_LABEL] == "1"
@@ -833,6 +845,24 @@ exec "$bin" bridge-relay --socket "$HOME/.local/state/herdr-native/run/$1.sock""
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_relay_on_the_listing_core_is_its_own() {
+        let list = serde_json::json!([
+            {"address": "leon/t3ps", "state": "live"},
+            {"address": "gx10/t1nc", "state": "live"},
+            {"address": "t1gr", "state": "live"},
+            {"address": "", "state": "live"},
+        ]);
+        let own: Vec<&str> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|terminal| on_this_core(terminal))
+            .filter_map(|terminal| terminal["address"].as_str())
+            .collect();
+        assert_eq!(own, ["t1gr"]);
+    }
+
     use super::*;
 
     #[test]
