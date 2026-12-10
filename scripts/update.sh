@@ -100,6 +100,21 @@ if [ "$DRY" = 1 ]; then
     exit 0
 fi
 
+# Keeps only the newest $1.before-* backup, and none under the old
+# herdr-native name: each one is a whole binary.
+prune_backups() {
+    dir=$(dirname "$1")
+    name=$(basename "$1")
+    keep=$(ls -t "$dir/$name".before-* 2>/dev/null | while IFS= read -r file; do
+        if [ -f "$file" ] && [ ! -L "$file" ]; then printf '%s\n' "$file"; break; fi
+    done || true)
+    for old in "$dir/$name".before-* "$dir"/herdr-native.before-*; do
+        { [ -f "$old" ] && [ ! -L "$old" ]; } || continue
+        [ "$old" = "$keep" ] && continue
+        rm -f "$old"
+    done
+}
+
 install_binary() {
     target=$1
     [ ! -d "$target" ] || die "$target is a directory"
@@ -110,6 +125,7 @@ install_binary() {
     fi
     install -m 0755 "$tmp/herdr-tui" "$staged"
     mv -f "$staged" "$target"
+    prune_backups "$target"
     say "installed $target"
 }
 
