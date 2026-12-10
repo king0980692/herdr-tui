@@ -1188,3 +1188,46 @@ async fn a_tab_follows_the_shared_layout_once_one_of_its_programs_was_removed() 
         app.state.assert_invariants_for_test();
     }
 }
+
+#[tokio::test]
+async fn a_bridge_route_serves_only_its_own_core_and_restarts_a_dock_started_without_it() {
+    use crate::terminal::connection::BridgeRoute;
+    let (client, _server) = tests::test_client();
+    let factory = TerminalFactory::test_hc(client);
+    let TerminalFactory::Hc(host) = &factory else {
+        panic!("an hc factory");
+    };
+    // A relay found while the source was on another core: not this one's.
+    *host.bridge_socket.lock().unwrap() = Some(BridgeRoute {
+        core: "other-core".into(),
+        socket: "/home/other/.local/state/herdr-native/run/other-core.sock".into(),
+    });
+    assert!(!factory.bridge_ready());
+    assert_eq!(factory.bridge_route(), None);
+    *host.bridge_socket.lock().unwrap() = Some(BridgeRoute {
+        core: "core-test".into(),
+        socket: "/Users/me/.local/state/herdr-native/run/core-test.sock".into(),
+    });
+    assert_eq!(
+        factory.bridge_route().as_deref(),
+        Some("/Users/me/.local/state/herdr-native/run/core-test.sock")
+    );
+
+    let mut app = app(factory);
+    app.install_test_session_terminal(crate::terminal::TerminalRuntime::test_with_screen_bytes(
+        20, 6, b"dock",
+    ));
+    // A dock that needs no bridge never restarts for one.
+    assert!(!app.session_terminal_route_stale());
+    // One that does, started with no route (or another): restarts.
+    if let Some(spec) = app.session_terminal_spec.as_mut() {
+        spec.needs_bridge = true;
+    }
+    assert!(app.session_terminal_route_stale());
+    // No relay on the current core yet: keep it until one runs.
+    let TerminalFactory::Hc(host) = &app.terminal_factory else {
+        panic!("an hc factory");
+    };
+    *host.bridge_socket.lock().unwrap() = None;
+    assert!(!app.session_terminal_route_stale());
+}

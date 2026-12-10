@@ -70,9 +70,27 @@ pub(crate) struct CoreHost {
     /// Programs this viewer started for its layout that herdr.app's
     /// document has not yet had from it (see `push_changes_started`).
     pub(crate) started: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// The bridge relay's socket on this (remote) core once it runs: new
-    /// programs there reach herdr-native through it.
-    pub(crate) bridge_socket: Arc<Mutex<Option<String>>>,
+    /// The bridge relay's socket once it runs, with the core it runs on:
+    /// new programs on that core reach herdr-native through it.
+    pub(crate) bridge_socket: Arc<Mutex<Option<BridgeRoute>>>,
+}
+
+/// Where a bridge relay listens, and the core it runs on. The socket path
+/// is that machine's, so it routes only programs started on the same core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BridgeRoute {
+    pub(crate) core: String,
+    pub(crate) socket: String,
+}
+
+impl BridgeRoute {
+    /// The socket for a program on `core`: none when the relay runs
+    /// elsewhere (the source moved to another core since it was found).
+    pub(crate) fn socket_for(route: Option<&Self>, core: &str) -> Option<String> {
+        route
+            .filter(|route| !core.is_empty() && route.core == core)
+            .map(|route| route.socket.clone())
+    }
 }
 impl Drop for CoreHost {
     fn drop(&mut self) {

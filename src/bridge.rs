@@ -581,7 +581,7 @@ mod host {
     pub(crate) async fn serve(
         client: &Client,
         api_socket: &Path,
-        socket: &std::sync::Mutex<Option<String>>,
+        socket: &std::sync::Mutex<Option<crate::terminal::connection::BridgeRoute>>,
     ) -> io::Result<()> {
         let core = client.hello.core.id.clone();
         // Only a machine that has this viewer's release now runs a relay
@@ -602,7 +602,10 @@ mod host {
                 .await?;
             if let Some(path) = relay_socket(&record["foreground"]["argv"]) {
                 if let Ok(mut socket) = socket.lock() {
-                    *socket = Some(path);
+                    *socket = Some(crate::terminal::connection::BridgeRoute {
+                        core: core.clone(),
+                        socket: path,
+                    });
                 }
                 break;
             }

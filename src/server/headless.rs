@@ -555,11 +555,12 @@ impl HeadlessServer {
                 needs_graphics_render = false;
             }
 
-            if self.app.state.session_terminal.is_none()
+            if (self.app.state.session_terminal.is_none()
                 && self
                     .app
                     .session_terminal_restart_deadline()
-                    .is_some_and(|at| now >= at)
+                    .is_some_and(|at| now >= at))
+                || self.app.session_terminal_route_stale()
             {
                 self.maintain_session_terminal(now, false);
                 self.stream_session_terminal();

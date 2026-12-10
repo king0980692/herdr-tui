@@ -59,6 +59,9 @@ pub(crate) struct SessionTerminalLife {
     failed: bool,
     replaced_plugin_noted: bool,
     stale_ended: bool,
+    /// The bridge socket the running terminal was started with, when it
+    /// needs the bridge.
+    route: Option<String>,
 }
 
 impl SessionTerminalLife {
@@ -160,7 +163,9 @@ impl App {
         if cols == 0 || rows == 0 {
             return Ok(());
         }
-        if self.state.session_terminal.is_some() {
+        if self.state.session_terminal.is_some()
+            && !self.restart_session_terminal_for_new_route(now)
+        {
             self.resize_session_terminal(cols, rows);
             return Ok(());
         }
@@ -180,6 +185,10 @@ impl App {
             return Ok(());
         }
         self.session_terminal_life.restart_at = None;
+        self.session_terminal_life.route = spec
+            .needs_bridge
+            .then(|| self.terminal_factory.bridge_route())
+            .flatten();
         let pane_id = PaneId::alloc();
         let terminal_id = TerminalId::alloc();
         let mut env = spec.env.clone();
@@ -256,6 +265,38 @@ impl App {
         });
         self.render_dirty.request_generic();
         self.render_notify.notify_one();
+    }
+
+    /// The running terminal reaches this server through the bridge but was
+    /// started with another socket than the bridge's now (the source moved
+    /// to another core, or it started against a stale relay). Cheap.
+    pub(crate) fn session_terminal_route_stale(&self) -> bool {
+        self.state.session_terminal.is_some()
+            && self
+                .session_terminal_spec
+                .as_ref()
+                .is_some_and(|spec| spec.needs_bridge)
+            && self
+                .terminal_factory
+                .bridge_route()
+                .is_some_and(|route| self.session_terminal_life.route.as_deref() != Some(&route))
+    }
+
+    /// Ends a terminal whose route is stale, so it starts again pointed at the
+    /// bridge that runs. Whether it was ended.
+    fn restart_session_terminal_for_new_route(&mut self, now: Instant) -> bool {
+        if !self.session_terminal_route_stale() {
+            return false;
+        }
+        tracing::info!(
+            from = ?self.session_terminal_life.route,
+            "the bridge moved; restarting the session terminal"
+        );
+        self.handle_session_terminal_exit(now, true);
+        // Ends the old program on its core before the new one starts.
+        self.session_terminal_life.stale_ended = false;
+        self.session_terminal_life.restart_at = None;
+        true
     }
 
     pub(crate) fn resize_session_terminal(&mut self, cols: u16, rows: u16) {

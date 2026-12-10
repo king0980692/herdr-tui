@@ -535,10 +535,18 @@ impl TerminalFactory {
     /// Whether programs on the source's machine can reach this server (its
     /// bridge runs there).
     pub(crate) fn bridge_ready(&self) -> bool {
-        matches!(self, Self::Hc(host) if host
-            .bridge_socket
-            .lock()
-            .is_ok_and(|socket| socket.is_some()))
+        self.bridge_route().is_some()
+    }
+
+    /// The bridge socket programs started now on the source's core get: only
+    /// a relay found on that same core.
+    pub(crate) fn bridge_route(&self) -> Option<String> {
+        let Self::Hc(host) = self else {
+            return None;
+        };
+        let core = host.client().ok()?.hello.core.id.clone();
+        let route = host.bridge_socket.lock().ok()?;
+        super::connection::BridgeRoute::socket_for(route.as_ref(), &core)
     }
 
     /// Runs one program on the source's machine and waits for it: its
@@ -931,10 +939,11 @@ impl TerminalFactory {
                 let bridge = self
                     .runs_on_shared_machine()
                     .then(|| {
-                        host.bridge_socket
-                            .lock()
-                            .ok()
-                            .and_then(|socket| socket.clone())
+                        let route = host.bridge_socket.lock().ok()?;
+                        super::connection::BridgeRoute::socket_for(
+                            route.as_ref(),
+                            &client.hello.core.id,
+                        )
                     })
                     .flatten();
                 let routed;
