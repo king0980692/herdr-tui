@@ -131,6 +131,76 @@ class StackSync(unittest.TestCase):
             with self.assertRaises(stack.Held):
                 stack.release_pins(release)
 
+    def test_tracks_take_latest_or_a_frozen_version_and_nothing_else(self):
+        self.assertEqual(stack.validate_tracks({'pi': 'latest', 'claude': '2.1.300'}), {'pi': 'latest', 'claude': '2.1.300'})
+        for bad in ({'codex': 'latest'}, {'pi': 'newest'}, {'pi': 1}, ['pi']):
+            with self.assertRaises(stack.Held):
+                stack.validate_tracks(bad)
+        # The release's version manifest stays numeric: older reconcilers validate it.
+        pins = json.loads(Path(__file__).with_name('stack-versions.json').read_text())
+        self.assertTrue(all(stack.re.fullmatch(r'\d+\.\d+\.\d+', v) for v in pins.values()))
+        stack.validate_tracks(json.loads(Path(__file__).with_name('stack-tracks.json').read_text()))
+
+    def test_track_target_follows_latest_freezes_or_falls_back_to_the_minimum(self):
+        pins = {'pi': '1.8.0', 'pi-bolt': '1.4.0', 'claude': '2.1.337'}
+        with patch.object(stack, 'upstream_latest', return_value='1.9.0') as latest:
+            self.assertEqual(stack.track_target('pi', pins, {'pi': 'latest'}), '1.9.0')
+            self.assertEqual(stack.track_target('pi', pins, {'pi': '1.7.5'}), '1.7.5')
+            self.assertEqual(stack.track_target('pi', pins, {}), '1.8.0')
+            latest.assert_called_once_with('pi')
+        # An upstream behind the release's minimum still brings hosts up to it.
+        with patch.object(stack, 'upstream_latest', return_value='1.3.9'):
+            self.assertEqual(stack.track_target('pi-bolt', pins, {'pi-bolt': 'latest'}), '1.4.0')
+
+    def test_upstream_latest_is_cached_and_held_only_without_any_answer(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(stack, 'STATE', Path(root)):
+            asked = []
+
+            def answer(value):
+                def latest():
+                    asked.append(value)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+                return latest
+
+            with patch.dict(stack.LATEST, {'claude': answer(OSError('offline'))}):
+                with self.assertRaisesRegex(stack.Held, 'unknown upstream'):
+                    stack.upstream_latest('claude', now=1000)
+            with patch.dict(stack.LATEST, {'claude': answer('2.1.341')}):
+                self.assertEqual(stack.upstream_latest('claude', now=1000), '2.1.341')
+            # Within three hours the cached answer is used without asking.
+            with patch.dict(stack.LATEST, {'claude': answer('2.1.350')}):
+                self.assertEqual(stack.upstream_latest('claude', now=1000 + stack.UPSTREAM_TTL - 1), '2.1.341')
+            self.assertEqual(asked, [asked[0], '2.1.341'])
+            # Stale and upstream unreachable (or nonsense): the last answer stands.
+            for failure in (stack.Held('rate limited'), ''):
+                with patch.dict(stack.LATEST, {'claude': answer(failure)}):
+                    self.assertEqual(stack.upstream_latest('claude', now=1000 + stack.UPSTREAM_TTL + 1), '2.1.341')
+            with patch.dict(stack.LATEST, {'claude': answer('2.1.350')}):
+                self.assertEqual(stack.upstream_latest('claude', now=1000 + stack.UPSTREAM_TTL + 1), '2.1.350')
+
+    def test_bolt_latest_reads_the_redirect_without_the_api(self):
+        error = stack.urllib.error.HTTPError(
+            'https://github.com/opensec-git/Pi-Bolt/releases/latest', 302, 'Found',
+            {'Location': 'https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.4.1'}, None)
+        opener = type('Opener', (), {'open': lambda self, request, timeout: (_ for _ in ()).throw(error)})()
+        with patch.object(stack.urllib.request, 'build_opener', return_value=opener):
+            self.assertEqual(stack.latest_bolt(), '1.4.1')
+        error.headers = {'Location': 'https://github.com/opensec-git/Pi-Bolt/releases/tag/v9'}
+        with patch.object(stack.urllib.request, 'build_opener', return_value=opener), self.assertRaises(stack.Held):
+            stack.latest_bolt()
+
+    def test_a_newer_installed_harness_is_never_downgraded(self):
+        with tempfile.TemporaryDirectory() as root:
+            exe = Path(root) / 'claude'
+            exe.write_text('')
+            with patch.object(stack, 'BIN', Path(root)), patch.object(stack, 'run', return_value=b'2.1.345 (Claude Code)') as run:
+                self.assertEqual(stack.harness(True, 'claude', '2.1.341', ['claude', 'install', '2.1.341']), '2.1.345')
+                run.assert_called_once()
+            with patch.object(stack, 'BIN', Path(root)), patch.object(stack, 'run', return_value=b'2.1.300 (Claude Code)'):
+                self.assertEqual(stack.harness(False, 'claude', '2.1.341', ['claude']), 'would update to 2.1.341')
+
 
 if __name__ == '__main__':
     unittest.main()

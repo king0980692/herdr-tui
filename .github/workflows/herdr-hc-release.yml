@@ -402,10 +402,10 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          cp ../scripts/stack-versions.json ../scripts/stack-sync.py .
+          cp ../scripts/stack-versions.json ../scripts/stack-tracks.json ../scripts/stack-sync.py .
           cp ../scripts/update.sh herdr-update.sh
           cp ../vendor/patches/project-supervisor/deveval-bench.patch pi-supervisor-deveval-bench.patch
-          sha256sum herdr-hc-* herdr-tui-* herdr-project-core-*.tar.gz pi-supervisor-project.tar.gz pi-supervisor-deveval-bench.patch stack-versions.json stack-sync.py herdr-update.sh | grep -v BUILD_INFO > SHA256SUMS
+          sha256sum herdr-hc-* herdr-tui-* herdr-project-core-*.tar.gz pi-supervisor-project.tar.gz pi-supervisor-deveval-bench.patch stack-versions.json stack-tracks.json stack-sync.py herdr-update.sh | grep -v BUILD_INFO > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish prerelease

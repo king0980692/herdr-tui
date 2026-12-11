@@ -17,6 +17,7 @@ import tarfile
 import time
 import platform
 import plistlib
+import urllib.error
 import urllib.request
 if os.name == 'posix':
     import fcntl
@@ -102,6 +103,109 @@ def release_pins(release):
     if set(data) != set(DEFAULT_PINS) or any(not isinstance(v, str) or not re.fullmatch(r'\d+\.\d+\.\d+', v) for v in data.values()):
         raise Held('invalid version manifest')
     return data
+
+
+TRACKED = ('pi', 'pi-bolt', 'claude')
+DEFAULT_TRACKS = {name: 'latest' for name in TRACKED}
+# How long a resolved upstream version is trusted before asking again. Each
+# host asks for itself, and unauthenticated GitHub allows 60 calls an hour.
+UPSTREAM_TTL = 3 * 3600
+
+
+def release_tracks(release):
+    """What each tracked harness follows: 'latest' or a frozen X.Y.Z.
+
+    A separate asset from stack-versions.json, whose strict format older
+    reconcilers still validate before they can replace themselves."""
+    asset = next((a for a in release['assets'] if a['name'] == 'stack-tracks.json'), None)
+    if asset is None:
+        return {}  # An older release: the pins stay minimums only.
+    url = f"https://github.com/king0980692/herdr-tui/releases/download/{release['tag_name']}/stack-tracks.json"
+    with urllib.request.urlopen(url, timeout=12) as f:
+        payload = f.read(16385)
+    if len(payload) > 16384 or asset.get('digest') != 'sha256:' + hashlib.sha256(payload).hexdigest():
+        raise Held('stack track manifest checksum failed')
+    return validate_tracks(json.loads(payload))
+
+
+def validate_tracks(data):
+    if not isinstance(data, dict) or not set(data) <= set(TRACKED) or any(
+        not isinstance(v, str) or not (v == 'latest' or re.fullmatch(r'\d+\.\d+\.\d+', v)) for v in data.values()
+    ):
+        raise Held('invalid track manifest')
+    return data
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def latest_pi():
+    return run(BIN / 'mise', '-C', HOME, 'latest', 'pi', timeout=60).decode(errors='replace')
+
+
+def latest_bolt():
+    # The releases/latest redirect names the tag without spending GitHub API quota.
+    request = urllib.request.Request('https://github.com/opensec-git/Pi-Bolt/releases/latest', method='HEAD', headers={'User-Agent': 'herdr-stack-sync'})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=12) as response:
+            location = response.headers.get('Location') or ''
+    except urllib.error.HTTPError as error:
+        location = error.headers.get('Location') or ''
+    found = re.search(r'/releases/tag/bolt-v(\d+\.\d+\.\d+)$', location)
+    if not found:
+        raise Held('Pi-Bolt latest release did not name a bolt-v tag')
+    return found.group(1)
+
+
+def latest_claude():
+    tags = fetch_json('https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags')
+    return tags.get('latest') or ''
+
+
+LATEST = {'pi': latest_pi, 'pi-bolt': latest_bolt, 'claude': latest_claude}
+
+
+def upstream_latest(name, now=None):
+    """The newest upstream version of `name`, cached for UPSTREAM_TTL. When
+    upstream cannot be asked, the last answer stands; with none, it is held."""
+    now = time.time() if now is None else now
+    path = STATE / 'upstream.json'
+    try:
+        cache = json.loads(path.read_text())
+        cache = cache if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        cache = {}
+    entry = cache.get(name) if isinstance(cache.get(name), dict) else {}
+    cached = entry.get('version') if isinstance(entry.get('version'), str) and version(entry['version']) else None
+    if cached and 0 <= now - float(entry.get('at') or 0) < UPSTREAM_TTL:
+        return cached
+    try:
+        found = version(LATEST[name]())
+    except (Held, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        found = ()
+    if not found:
+        if cached:
+            return cached
+        raise Held(f'latest {name} unknown upstream; nothing changed')
+    resolved = '.'.join(map(str, found))
+    cache[name] = {'version': resolved, 'at': now}
+    publish(path, (json.dumps(cache, indent=2) + '\n').encode())
+    return resolved
+
+
+def track_target(name, pins, tracks):
+    """The version `name` is brought up to: a frozen one as given, the
+    newest upstream (never below the release's minimum) for 'latest', and the
+    minimum alone when the release names no track."""
+    track = tracks.get(name)
+    if track is None:
+        return pins[name]
+    if track != 'latest':
+        return track
+    latest = upstream_latest(name)
+    return max(latest, pins[name], key=version)
 
 
 def asset_digest(release, name):
@@ -708,6 +812,11 @@ def main():
             release_error = str(error) if isinstance(error, Held) else type(error).__name__
             release = None
             pins = DEFAULT_PINS
+        try:
+            tracks = release_tracks(release) if release is not None else DEFAULT_TRACKS
+            tracks_error = None
+        except (Held, OSError, ValueError, KeyError) as error:
+            tracks, tracks_error = {}, str(error) if isinstance(error, Held) else type(error).__name__
         mise = BIN / 'mise'
         claude = BIN / 'claude'
 
@@ -718,6 +827,14 @@ def main():
             if release_error is not None:
                 raise Held(release_error)
             return herdr(args.apply, release)
+
+        def tracked(name, update):
+            # Each harness resolves on its own: one upstream down holds only it.
+            if tracks_error is not None:
+                raise Held(tracks_error)
+            target = track_target(name, pins, tracks)
+            detail = update(target)
+            return f'{detail} (target {target}, {tracks.get(name, "minimum")})'
 
         def extension_action():
             if result['components']['dotfiles']['state'] != 'ok':
@@ -732,10 +849,10 @@ def main():
             'dotfiles': lambda: dotfiles(args.apply),
             'extensions': extension_action,
             'mise': lambda: harness(verified_apply(), 'mise', pins['mise'], [mise, 'self-update', '--yes', '--no-plugins', pins['mise']]),
-            'pi': lambda: harness(verified_apply(), 'pi', pins['pi'], [mise, '-C', HOME, 'install', 'pi@' + pins['pi']], local_only=False),
+            'pi': lambda: tracked('pi', lambda t: harness(verified_apply(), 'pi', t, [mise, '-C', HOME, 'install', 'pi@' + t], local_only=False)),
             'codex': lambda: harness(verified_apply(), 'codex', pins['codex'], [mise, '-C', HOME, 'install', 'aqua:openai/codex@' + pins['codex']], local_only=False),
-            'pi-bolt': lambda: bolt(verified_apply(), pins['pi-bolt'], args.bootstrap_pi_bolt),
-            'claude': lambda: harness(verified_apply(), 'claude', pins['claude'], [claude, 'install', pins['claude']]),
+            'pi-bolt': lambda: tracked('pi-bolt', lambda t: bolt(verified_apply(), t, args.bootstrap_pi_bolt)),
+            'claude': lambda: tracked('claude', lambda t: harness(verified_apply(), 'claude', t, [claude, 'install', t])),
             'mise-tools': lambda: mise_tools(args.apply, maintenance) if result['components']['dotfiles']['state'] == 'ok' else 'dotfiles held; tool install skipped',
             'magpie': lambda: magpie(args.apply, maintenance, args.gateway),
             'stack-sync': lambda: updater(release, args.apply) if release_error is None else 'release verification held',

@@ -4,7 +4,7 @@
 
 ## Publish and roll out
 
-1. Review changes on the Herdr TUI source checkout. Put approved agent runtime versions in `scripts/stack-versions.json`.
+1. Review changes on the Herdr TUI source checkout. Put minimum agent runtime versions in `scripts/stack-versions.json`. Pi, Pi-Bolt and Claude follow `scripts/stack-tracks.json` instead (see [Harness tracks](#harness-tracks)); their new upstream versions roll out without a Herdr release.
 2. Push a `herdr-hc-<date>-<short-sha>` release tag. The release workflow builds platform binaries and publishes the version manifest, reconciler, and installer with their checksums. An unpublished commit or a local Linux build cannot update Mac viewers.
 3. The user timers check every 30 minutes while the host is running. Runtime upgrades that do not require stopping a process are applied when possible. Herdr applies on the next automatic check after publication and restarts its presentation server. There is no maintenance-hour gate for Herdr itself. A sleeping or offline host updates after it resumes and its timer runs. Herdr verifies the platform-specific hashes of both the viewer and bridge helper and confirms that the running server is using the new viewer before reporting success. Central Magpie updates and installs from the full mise tool list still wait for 04:00–04:59 in the host's local time. Running agents are not restarted. New agent sessions load updated extensions and runtime binaries.
 
@@ -29,8 +29,23 @@ On macOS, the timer is a LaunchAgent attached to a logged-in user's GUI session.
 - **Dotfiles:** the runner checks Git connectivity and compares the live tree with the incoming change. It only fast-forwards. Diverged commits, overlaps with local files, and damaged repositories are reported instead of reset, stashed, or automatically rebased.
 - **Mise:** the committed global file is the shared tool list. If the working copy differs, the full tool install is held. Host-only overrides should live in an ignored `mise/config.local.toml`, not in the shared file. Commit intentional shared changes from one checkout, then let other hosts pull.
 - **Extensions:** the runner manages the two named Pi extensions and the Claude statusline script. It adopts missing files or unmodified copies of previously published versions. Modified copies and unrelated symlinks are left alone. It will only add a missing Claude `statusLine` key; it does not merge the entire settings file. Pi and Pi-Bolt use the same default agent directory unless configured otherwise.
-- **Runtimes:** pins are minimum approved versions. Newer installations are kept; this runner does not downgrade tools or replace an installation owned by another package manager. A version is reported as updated only after the active binary is checked.
+- **Runtimes:** pins are minimum approved versions; Pi, Pi-Bolt and Claude may follow upstream (see below). Newer installations are kept; this runner does not downgrade tools or replace an installation owned by another package manager. A version is reported as updated only after the active binary is checked.
 - **Magpie:** use the shared gateway for a consistent catalog, account pool and usage view. Only its central instance self-updates through the runner. The runner never transfers sign-ins, API keys, sessions, or account databases.
+
+## Harness tracks
+
+`scripts/stack-tracks.json` is published with each release. It names what Pi, Pi-Bolt and Claude follow:
+
+- `"latest"`: the newest upstream version, checked on every timer run. Pi uses `mise latest pi`. Pi-Bolt reads the tag that `https://github.com/opensec-git/Pi-Bolt/releases/latest` redirects to (`bolt-v*`), without the GitHub API. Claude uses the `latest` dist-tag of `@anthropic-ai/claude-code` on the npm registry. The target is never below the minimum in `stack-versions.json`.
+- `"X.Y.Z"`: frozen at that version. Use this to stop a bad upstream release from rolling out, then publish a release.
+
+Mise and Codex are not tracked and keep their minimum pins. A release without the file treats all pins as minimums.
+
+These versions are not kept in `stack-versions.json` because older reconcilers reject any non-numeric value there and could then never replace themselves.
+
+Each host caches what upstream answered in `~/.local/state/herdr-stack/upstream.json` for 3 hours, which keeps every host well inside the unauthenticated GitHub limit of 60 calls an hour. When upstream cannot be reached or answers nonsense, the last cached answer stands. With no answer at all, only that harness is reported as held; nothing is downgraded and other components continue.
+
+New harness versions install on the next timer run, with no maintenance window, like Herdr. Running agents keep their binary; new sessions start the new one. Installs still require 6 GiB free and report success only after the active binary shows the new version. An installed version newer than the target (for example a Claude `next` build) is kept.
 
 ## Inspect or update now
 
