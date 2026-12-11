@@ -1,327 +1,210 @@
-//! Client-owned polling of an explicitly registered, read-only Supervisor source.
+//! Client-owned, read-only view of the local hc core's live terminals for the
+//! Projects sidebar. Reads `terminal.list` (every machine the core reaches)
+//! and `terminal.identity` per terminal (cached; failures retried); it never
+//! changes a terminal.
 
 use super::ClientLoopEvent;
-use serde::Deserialize;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt as _;
 
-const MAX_REGISTRATION: usize = 16 * 1024;
-const MAX_SNAPSHOT: usize = 1024 * 1024;
-const MAX_PROJECTS: usize = 64;
-const POLL_INTERVAL: Duration = Duration::from_secs(15);
-const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const RECONNECT_DELAY: Duration = Duration::from_secs(10);
+/// Time one poll may spend resolving identities; the rest waits for the next.
+const IDENTITY_BUDGET: Duration = Duration::from_secs(3);
+const IDENTITY_TIMEOUT: Duration = Duration::from_secs(2);
+/// A terminal whose identity failed (older hc, timeout) is asked again after this.
+const IDENTITY_RETRY: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Source {
-    target: String,
-    executable: String,
-    config: String,
-    authority_id: String,
-    epoch: String,
-    project_id: Option<String>,
+type IdentityKey = (String, Option<u64>);
+
+/// A resolved execution, or when resolving it last failed.
+#[derive(Clone, Debug)]
+enum Identity {
+    Found(Value),
+    Failed(Instant),
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Snapshot {
-    schema_version: u32,
-    authority_id: String,
-    epoch: String,
-    source_revision: String,
-    pub(super) source_updated_at: String,
-    pub(super) projects: Vec<Project>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Project {
-    pub(super) project_id: String,
-    pub(super) name: String,
-    pub(super) state: String,
-    pub(super) supervisor: Supervisor,
-    pub(super) tasks: Vec<Task>,
-    pub(super) workers: Vec<Worker>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Supervisor {
-    pub(super) supervisor_id: String,
-    pub(super) name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Task {
-    pub(super) task_id: String,
-    pub(super) name: String,
-    pub(super) state: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Worker {
-    pub(super) task_id: String,
-    pub(super) attempt_number: u64,
-    pub(super) machine: Option<String>,
-    pub(super) state: String,
-    pub(super) execution: Option<crate::api::schema::TerminalExecution>,
-    pub(super) live_status: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum SourceView {
     #[default]
-    Disabled,
-    Invalid,
-    Unavailable,
-    Online(Arc<Snapshot>),
-    Stale(Arc<Snapshot>),
+    Connecting,
+    Online(Arc<Inventory>),
+    Unavailable(String),
 }
 
-impl Snapshot {
-    pub(super) fn identity(&self) -> (&str, &str) {
-        (&self.authority_id, &self.epoch)
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Inventory {
+    /// The local core's own machine name, for its unprefixed addresses.
+    pub(super) here: String,
+    pub(super) terminals: Vec<project_tree::Terminal>,
 }
 
-impl SourceView {
-    pub(super) fn snapshot(&self) -> Option<&Snapshot> {
-        match self {
-            Self::Online(snapshot) | Self::Stale(snapshot) => Some(snapshot),
-            _ => None,
-        }
-    }
+/// Same terminal while its address and start time match.
+fn identity_key(terminal: &project_tree::Terminal) -> IdentityKey {
+    (
+        terminal.address.clone(),
+        terminal.facts.get("created_ms").and_then(Value::as_u64),
+    )
 }
 
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+fn execution(reply: &Value) -> Option<Value> {
+    let field = |key: &str| {
+        reply
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    Some(json!({
+        "owner_core_id": field("owner_core_id")?,
+        "terminal_address": field("terminal_address")?,
+        "holder_instance": field("holder_instance")?,
+        "program_instance": field("program_instance")?,
+    }))
 }
 
-fn read_source(path: &Path) -> Result<Option<Source>, ()> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        _ => return Err(()),
-    }
-    let file = std::fs::File::open(path).map_err(|_| ())?;
-    let mut text = String::new();
-    file.take((MAX_REGISTRATION + 1) as u64)
-        .read_to_string(&mut text)
-        .map_err(|_| ())?;
-    if text.len() > MAX_REGISTRATION {
-        return Err(());
-    }
-    let source: Source = toml::from_str(&text).map_err(|_| ())?;
-    crate::remote::validate_remote_target(&source.target).map_err(|_| ())?;
-    for path in [&source.executable, &source.config] {
-        if !path.starts_with('/') || path.len() > 4096 || path.chars().any(char::is_control) {
-            return Err(());
-        }
-    }
-    if !valid_id(&source.authority_id)
-        || !valid_id(&source.epoch)
-        || source.project_id.as_deref().is_some_and(|id| !valid_id(id))
-    {
-        return Err(());
-    }
-    Ok(Some(source))
-}
-
-fn decode(bytes: &[u8], source: &Source) -> Option<Snapshot> {
-    if bytes.len() > MAX_SNAPSHOT {
-        return None;
-    }
-    let snapshot: Snapshot = serde_json::from_slice(bytes).ok()?;
-    if snapshot.schema_version != 1
-        || snapshot.authority_id != source.authority_id
-        || snapshot.epoch != source.epoch
-        || snapshot.source_revision.len() != 64
-        || !snapshot
-            .source_revision
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-        || snapshot.projects.len() > MAX_PROJECTS
-        || source.project_id.as_ref().is_some_and(
-            |id| !matches!(snapshot.projects.as_slice(), [project] if project.project_id == *id),
-        )
-    {
-        return None;
-    }
-    let mut projects = std::collections::HashSet::new();
-    if !snapshot.projects.iter().all(|project| {
-        valid_id(&project.project_id)
-            && projects.insert(&project.project_id)
-            && valid_project(project)
-    }) {
-        return None;
-    }
-    Some(snapshot)
-}
-
-fn valid_project(project: &Project) -> bool {
-    if !valid_id(&project.supervisor.supervisor_id)
-        || project.tasks.len() > 200
-        || project.workers.len() > 4000
-    {
-        return false;
-    }
-    let mut tasks = std::collections::HashSet::new();
-    let mut attempts = std::collections::HashSet::new();
-    project
-        .tasks
-        .iter()
-        .all(|task| valid_id(&task.task_id) && tasks.insert(&task.task_id))
-        && project.workers.iter().all(|worker| {
-            valid_id(&worker.task_id)
-                && worker.attempt_number > 0
-                && attempts.insert((&worker.task_id, worker.attempt_number))
+pub(super) fn terminals(list: &Value) -> Vec<project_tree::Terminal> {
+    list.get("terminals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|record| {
+            let mut facts: Map<String, Value> = record.as_object()?.clone();
+            let address = facts.remove("address")?.as_str()?.to_owned();
+            Some(project_tree::Terminal { address, facts })
         })
+        .collect()
 }
 
-async fn fetch(source: &Source) -> Option<Snapshot> {
-    let ssh = crate::remote::RemoteSsh::new_noninteractive(source.target.clone());
-    let command = format!(
-        "exec {} project-view --config {}",
-        crate::remote::shell_quote(&source.executable),
-        crate::remote::shell_quote(&source.config)
-    );
-    let mut child = tokio::process::Command::from(ssh.command())
-        .args(["-o", "ClearAllForwardings=yes"])
-        .arg(command)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()?
-        .take((MAX_SNAPSHOT + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .ok()?;
-    if bytes.len() > MAX_SNAPSHOT || !child.wait().await.ok()?.success() {
-        return None;
-    }
-    decode(&bytes, source)
+/// Keys to ask about now: never asked first, then failures past their retry.
+fn due(
+    keys: &[IdentityKey],
+    identities: &HashMap<IdentityKey, Identity>,
+    now: Instant,
+) -> Vec<IdentityKey> {
+    let mut fresh: Vec<_> = keys
+        .iter()
+        .filter(|k| !identities.contains_key(*k))
+        .cloned()
+        .collect();
+    fresh.extend(keys.iter().filter(|k| {
+        matches!(identities.get(*k), Some(Identity::Failed(at)) if now.duration_since(*at) >= IDENTITY_RETRY)
+    }).cloned());
+    fresh
 }
 
-pub(super) fn watch(
-    path: PathBuf,
-    events: tokio::sync::mpsc::Sender<ClientLoopEvent>,
-    quit: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        let mut registered = None;
-        let mut cache: Option<(Instant, Arc<Snapshot>)> = None;
-        let mut previous = SourceView::Disabled;
-        while !quit.load(Ordering::Acquire) {
-            let read_path = path.clone();
-            let Ok(source) = tokio::task::spawn_blocking(move || read_source(&read_path)).await
-            else {
+async fn poll(
+    client: &crate::hc::Client,
+    identities: &mut HashMap<IdentityKey, Identity>,
+) -> std::io::Result<Inventory> {
+    let mut terminals = terminals(&client.call("terminal.list", json!({})).await?);
+    let keys: Vec<_> = terminals.iter().map(identity_key).collect();
+    let present: std::collections::HashSet<_> = keys.iter().collect();
+    identities.retain(|key, _| present.contains(key));
+    if client.hello.methods.contains("terminal.identity") {
+        let started = Instant::now();
+        for key in due(&keys, identities, started) {
+            let left = IDENTITY_BUDGET.saturating_sub(started.elapsed());
+            if left.is_zero() {
                 break;
+            }
+            let call = client.call("terminal.identity", json!({ "terminal": key.0 }));
+            let found = tokio::time::timeout(left.min(IDENTITY_TIMEOUT), call)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|reply| execution(&reply));
+            // Older routed cores answer needs_update; asked again after IDENTITY_RETRY.
+            identities.insert(
+                key,
+                found.map_or(Identity::Failed(Instant::now()), Identity::Found),
+            );
+        }
+    }
+    for terminal in &mut terminals {
+        if let Some(Identity::Found(execution)) = identities.get(&identity_key(terminal)) {
+            terminal.facts.insert("execution".into(), execution.clone());
+        }
+    }
+    Ok(Inventory {
+        here: client.hello.core.name.clone(),
+        terminals,
+    })
+}
+
+pub(super) fn watch(events: tokio::sync::mpsc::Sender<ClientLoopEvent>, quit: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let mut previous = SourceView::Connecting;
+        while !quit.load(Ordering::Acquire) {
+            let connected = tokio::select! {
+                _ = events.closed() => break,
+                connected = crate::hc::Client::connect(crate::hc::shared::registry_command()) => connected,
             };
-            let current = match source {
-                Ok(Some(source)) => {
-                    if registered.as_ref() != Some(&source) {
-                        cache = None;
+            let client = match connected {
+                Ok(client) => client,
+                Err(error) => {
+                    let view = SourceView::Unavailable(error.to_string());
+                    if view != previous {
+                        previous = view.clone();
+                        if events
+                            .send(ClientLoopEvent::ProjectSource(view))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    let result = tokio::select! {
-                        _ = events.closed() => break,
-                        result = tokio::time::timeout(Duration::from_secs(6), fetch(&source)) => result,
-                    };
-                    // Discard a result when the operator changes or removes its registration mid-read.
-                    let read_path = path.clone();
-                    let still_registered =
-                        tokio::task::spawn_blocking(move || read_source(&read_path)).await;
-                    if !matches!(still_registered, Ok(Ok(Some(ref current))) if current == &source)
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+            };
+            let mut identities = HashMap::new();
+            while !quit.load(Ordering::Acquire) {
+                let view = match poll(&client, &mut identities).await {
+                    Ok(inventory) => SourceView::Online(Arc::new(inventory)),
+                    Err(error) => SourceView::Unavailable(error.to_string()),
+                };
+                let failed = matches!(view, SourceView::Unavailable(_));
+                if view != previous {
+                    previous = view.clone();
+                    if events
+                        .send(ClientLoopEvent::ProjectSource(view))
+                        .await
+                        .is_err()
                     {
-                        cache = None;
-                        registered = None;
-                        if previous != SourceView::Disabled {
-                            previous = SourceView::Disabled;
-                            if events
-                                .send(ClientLoopEvent::ProjectSource(previous.clone()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    registered = Some(source);
-                    let now = Instant::now();
-                    if let Ok(Some(snapshot)) = result {
-                        let snapshot = Arc::new(snapshot);
-                        cache = Some((now, snapshot.clone()));
-                        SourceView::Online(snapshot)
-                    } else if let Some((seen, snapshot)) = &cache {
-                        if now.duration_since(*seen) < CACHE_TTL {
-                            SourceView::Stale(snapshot.clone())
-                        } else {
-                            cache = None;
-                            SourceView::Unavailable
-                        }
-                    } else {
-                        SourceView::Unavailable
+                        client.disconnect();
+                        return;
                     }
                 }
-                absent => {
-                    registered = None;
-                    cache = None;
-                    if absent.is_err() {
-                        SourceView::Invalid
-                    } else {
-                        SourceView::Disabled
-                    }
-                }
-            };
-            if current != previous {
-                previous = current.clone();
-                if events
-                    .send(ClientLoopEvent::ProjectSource(current))
-                    .await
-                    .is_err()
-                {
+                if failed {
+                    client.disconnect();
                     break;
                 }
+                tokio::select! {
+                    _ = events.closed() => {
+                        client.disconnect();
+                        return;
+                    }
+                    _ = tokio::time::sleep(POLL_INTERVAL) => {}
+                }
             }
-            let delay = if previous.snapshot().is_some_and(|snapshot| {
-                snapshot.projects.iter().any(|project| {
-                    project
-                        .workers
-                        .iter()
-                        .any(|worker| worker.state == "live" && worker.execution.is_some())
-                })
-            }) {
-                LIVE_POLL_INTERVAL
-            } else {
-                POLL_INTERVAL
-            };
-            tokio::select! {
-                _ = events.closed() => break,
-                _ = tokio::time::sleep(delay) => {}
+            if failed_sleep(&quit).await {
+                break;
             }
         }
     });
+}
+
+async fn failed_sleep(quit: &AtomicBool) -> bool {
+    if quit.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::time::sleep(RECONNECT_DELAY).await;
+    false
 }
 
 #[cfg(test)]
@@ -329,60 +212,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_view_snapshot_rejects_wrong_authority_epoch_and_version() {
-        let source = Source {
-            target: "test-host".into(),
-            executable: "/opt/pi-supervisor".into(),
-            config: "/etc/project.json".into(),
-            authority_id: "mac-m1".into(),
-            epoch: "pilot".into(),
-            project_id: Some("spooky".into()),
-        };
-        let mut data = serde_json::json!({
-            "schemaVersion":1, "authorityId":"mac-m1", "epoch":"pilot", "sourceRevision":"a".repeat(64),
-            "sourceUpdatedAt":"2026-12-07T07:43:00Z",
-            "projects":[{
-                "projectId":"spooky", "name":"Spooky", "state":"complete",
-                "supervisor":{"supervisorId":"supervisor", "name":"Supervisor"},
-                "tasks":[], "workers":[]
-            }]
-        });
-        assert!(decode(&data.to_string().into_bytes(), &source).is_some());
-        for (field, invalid) in [
-            ("authorityId", serde_json::json!("other")),
-            ("epoch", serde_json::json!("previous")),
-            ("schemaVersion", serde_json::json!(2)),
-        ] {
-            let original = std::mem::replace(&mut data[field], invalid);
-            assert!(
-                decode(&data.to_string().into_bytes(), &source).is_none(),
-                "accepted wrong {field}"
-            );
-            data[field] = original;
-        }
-        data["projects"][0]["projectId"] = serde_json::json!("other");
-        assert!(decode(&data.to_string().into_bytes(), &source).is_none());
-        assert!(decode(&vec![b'x'; MAX_SNAPSHOT + 1], &source).is_none());
+    fn list_records_keep_their_facts_and_drop_rows_without_an_address() {
+        let list = json!({"terminals": [
+            {"address": "mac-m1/t1", "labels": {"psv.task": "x"}, "created_ms": 5},
+            {"labels": {}},
+        ]});
+        let ts = terminals(&list);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].address, "mac-m1/t1");
+        assert_eq!(ts[0].facts["labels"]["psv.task"], "x");
+        assert_eq!(identity_key(&ts[0]), ("mac-m1/t1".into(), Some(5)));
+    }
 
-        let automatic = Source {
-            project_id: None,
-            ..source
-        };
-        let projects = data["projects"].as_array_mut().unwrap();
-        let mut second = projects[0].clone();
-        second["projectId"] = serde_json::json!("spaceship-titanic");
-        projects.push(second);
-        assert_eq!(
-            decode(&data.to_string().into_bytes(), &automatic)
-                .unwrap()
-                .projects
-                .len(),
-            2
+    // Opt-in: reads the developer's own local hc core, read-only.
+    #[tokio::test]
+    #[ignore = "needs a running local hc core"]
+    async fn live_local_core_feeds_the_project_tree() {
+        let client = crate::hc::Client::connect(crate::hc::shared::registry_command())
+            .await
+            .expect("connect to the local hc core");
+        let mut identities = HashMap::new();
+        let inventory = poll(&client, &mut identities).await.expect("terminal.list");
+        client.disconnect();
+        assert!(!inventory.terminals.is_empty());
+        let resolved = inventory
+            .terminals
+            .iter()
+            .filter(|t| t.facts.contains_key("execution"))
+            .count();
+        let model = project_tree::classify(&inventory.terminals, &inventory.here);
+        let view = project_tree::ViewState::requiring_execution();
+        eprintln!(
+            "here={} terminals={} with execution={resolved}",
+            inventory.here,
+            inventory.terminals.len()
         );
-        data["projects"][1]["projectId"] = data["projects"][0]["projectId"].clone();
-        assert!(decode(&data.to_string().into_bytes(), &automatic).is_none());
-        data["projects"] = serde_json::json!([]);
-        let empty = decode(&data.to_string().into_bytes(), &automatic).unwrap();
-        assert_eq!(empty.identity(), ("mac-m1", "pilot"));
+        for row in project_tree::rows(&model, &view) {
+            let text: String = row.spans.iter().map(|(t, _)| t.as_str()).collect();
+            eprintln!("{}{text}", if row.clickable { "  " } else { "x " });
+        }
+    }
+
+    #[test]
+    fn an_identity_reply_becomes_an_execution_only_when_complete() {
+        let reply = json!({"owner_core_id": "c", "terminal_address": "t1", "holder_instance": "h",
+                           "program_instance": "p", "state": "live"});
+        assert_eq!(execution(&reply).expect("complete")["owner_core_id"], "c");
+        assert!(execution(&json!({"owner_core_id": "c"})).is_none());
+    }
+
+    #[test]
+    fn identities_are_asked_once_and_failures_again_after_the_retry_delay() {
+        let now = Instant::now();
+        let key = |a: &str| (a.to_string(), Some(1));
+        let identities = HashMap::from([
+            (key("found"), Identity::Found(json!({}))),
+            (key("failed-now"), Identity::Failed(now)),
+            (
+                key("failed-long-ago"),
+                Identity::Failed(now - IDENTITY_RETRY),
+            ),
+        ]);
+        let keys = ["found", "failed-now", "failed-long-ago", "new"].map(key);
+        assert_eq!(
+            due(&keys, &identities, now),
+            [key("new"), key("failed-long-ago")]
+        );
     }
 }

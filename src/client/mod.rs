@@ -688,11 +688,7 @@ async fn run_client_loop(
             catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
         }
         jump_request::watch(event_tx.clone(), should_quit.clone());
-        project_source::watch(
-            crate::config::config_path().with_file_name("project-view.toml"),
-            event_tx.clone(),
-            should_quit.clone(),
-        );
+        project_source::watch(event_tx.clone(), should_quit.clone());
     }
 
     // This (foreground) client owns the prefix ASCII input-source switch

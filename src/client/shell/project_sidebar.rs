@@ -1,217 +1,78 @@
+//! The Projects sidebar: hc's live terminals as Project → Supervisor Run →
+//! Worker, drawn and hit-tested by the `project-tree` crate. Hover shows a
+//! terminal's details; a click focuses the pane running it, or opens it in
+//! the focused workspace when no pane does.
+
 use super::*;
 use crate::api::schema::TerminalExecution;
-use crate::client::project_source::{SourceView, Worker};
+use crate::client::project_source::SourceView;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Fold {
-    Project(usize),
-    Supervisor(usize),
-    Others,
-}
-
-#[derive(Default)]
 pub(super) struct ProjectsSidebar {
     pub(super) open: bool,
     source: SourceView,
-    rows: Vec<(String, Option<Fold>)>,
-    worker_targets: HashMap<usize, TerminalExecution>,
-    stale_label: String,
-    project_folded: HashSet<String>,
-    supervisor_folded: HashSet<String>,
-    show_others: bool,
-    scroll: usize,
+    model: project_tree::Model,
+    view: project_tree::ViewState,
+    rows: Vec<project_tree::Row>,
 }
 
-fn display(text: &str) -> String {
-    text.chars().take(160).map(|ch| {
-        if ch.is_control() || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            ' '
-        } else {
-            ch
+impl Default for ProjectsSidebar {
+    fn default() -> Self {
+        Self {
+            open: false,
+            source: SourceView::default(),
+            model: project_tree::Model::default(),
+            // Focus goes by hc execution identity; rows without one only hover.
+            view: project_tree::ViewState::requiring_execution(),
+            rows: Vec::new(),
         }
-    }).collect()
-}
-
-fn branch(last: bool) -> &'static str {
-    if last {
-        "└─ "
-    } else {
-        "├─ "
     }
 }
 
-fn worker_row(worker: &Worker, indent: &str, last: bool) -> String {
-    let status = worker.live_status.as_deref().unwrap_or("live");
-    let machine = worker.machine.as_deref().map(display).unwrap_or_default();
-    format!(
-        "{indent}{}● #{} {machine} · {}",
-        branch(last),
-        worker.attempt_number,
-        display(status)
-    )
+fn tree_palette(palette: &Palette) -> project_tree::Palette {
+    project_tree::Palette {
+        text: palette.text,
+        dim: palette.overlay0,
+        accent: palette.accent,
+        working: palette.yellow,
+        blocked: palette.red,
+        idle: palette.green,
+        done: palette.teal,
+        hover: palette.surface1,
+        selected: palette.active_row_bg,
+    }
 }
 
 impl ProjectsSidebar {
     pub(super) fn update(&mut self, source: SourceView) {
-        if self.source.snapshot().map(|snapshot| snapshot.identity())
-            != source.snapshot().map(|snapshot| snapshot.identity())
-        {
-            self.project_folded.clear();
-            self.supervisor_folded.clear();
-            self.scroll = 0;
+        if let SourceView::Online(inventory) = &source {
+            self.model = project_tree::classify(&inventory.terminals, &inventory.here);
+            self.rebuild_rows();
         }
-        if let SourceView::Online(snapshot) = &source {
-            let present: HashSet<_> = snapshot
-                .projects
-                .iter()
-                .map(|p| p.project_id.as_str())
-                .collect();
-            self.project_folded
-                .retain(|id| present.contains(id.as_str()));
-            self.supervisor_folded
-                .retain(|id| present.contains(id.as_str()));
-        }
-        if let SourceView::Stale(snapshot) = &source {
-            self.stale_label = format!(" Stale · {}", display(&snapshot.source_updated_at));
-        }
+        // While hc is unreachable the last tree stays, under a status line.
         self.source = source;
-        self.rebuild_rows();
-    }
-
-    fn status(&self) -> Option<&str> {
-        match self.source {
-            SourceView::Disabled => Some(" No project source configured"),
-            SourceView::Invalid => Some(" Check project-view.toml"),
-            SourceView::Unavailable => Some(" Project source unavailable"),
-            SourceView::Stale(_) => Some(&self.stale_label),
-            SourceView::Online(_) if self.rows.is_empty() => Some(" No live Workers"),
-            SourceView::Online(_) => None,
-        }
     }
 
     fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        self.worker_targets.clear();
-        let SourceView::Online(snapshot) = &self.source else {
-            return;
-        };
-        for (project_index, project) in snapshot.projects.iter().enumerate() {
-            let mut workers = HashMap::<&str, Vec<(&Worker, &TerminalExecution)>>::new();
-            for worker in &project.workers {
-                if worker.state == "live" {
-                    if let Some(execution) = &worker.execution {
-                        workers
-                            .entry(&worker.task_id)
-                            .or_default()
-                            .push((worker, execution));
-                    }
-                }
-            }
-            if workers.is_empty() {
-                continue;
-            }
-            let project_folded = self.project_folded.contains(&project.project_id);
-            let project_marker = if project_folded { '▸' } else { '▾' };
-            self.rows.push((
-                format!(
-                    " {project_marker} {} · {}",
-                    display(&project.name),
-                    display(&project.state)
-                ),
-                Some(Fold::Project(project_index)),
-            ));
-            if project_folded {
-                continue;
-            }
-            let supervisor_folded = self.supervisor_folded.contains(&project.project_id);
-            let supervisor_marker = if supervisor_folded { '▸' } else { '▾' };
-            self.rows.push((
-                format!(
-                    " └─ {supervisor_marker} {} · Supervisor",
-                    display(&project.supervisor.name)
-                ),
-                Some(Fold::Supervisor(project_index)),
-            ));
-            if supervisor_folded {
-                continue;
-            }
-            let tasks = project
-                .tasks
-                .iter()
-                .filter(|task| workers.contains_key(task.task_id.as_str()))
-                .collect::<Vec<_>>();
-            let has_ungrouped_workers = workers.len() > tasks.len();
-            for (index, task) in tasks.iter().enumerate() {
-                let last = index + 1 == tasks.len() && !has_ungrouped_workers;
-                let marker = match task.state.as_str() {
-                    "done" => '✓',
-                    "failed" => '×',
-                    "working" => '◐',
-                    _ => '○',
-                };
-                self.rows.push((
-                    format!(
-                        "    {}{marker} {} · {}",
-                        branch(last),
-                        display(&task.name),
-                        display(&task.state)
-                    ),
-                    None,
-                ));
-                if let Some(attempts) = workers.remove(task.task_id.as_str()) {
-                    let indent = if last { "       " } else { "    │  " };
-                    for (index, (worker, execution)) in attempts.iter().enumerate() {
-                        self.worker_targets
-                            .insert(self.rows.len(), (*execution).clone());
-                        self.rows.push((
-                            worker_row(worker, indent, index + 1 == attempts.len()),
-                            None,
-                        ));
-                    }
-                }
-            }
-            if !workers.is_empty() {
-                self.rows
-                    .push(("    └─ Workers without a Task".into(), None));
-                let mut ungrouped = project
-                    .workers
-                    .iter()
-                    .filter_map(|worker| {
-                        (worker.state == "live" && workers.contains_key(worker.task_id.as_str()))
-                            .then_some(worker)
-                            .zip(worker.execution.as_ref())
-                    })
-                    .peekable();
-                while let Some((worker, execution)) = ungrouped.next() {
-                    self.worker_targets
-                        .insert(self.rows.len(), execution.clone());
-                    let text = worker_row(worker, "       ", ungrouped.peek().is_none());
-                    self.rows
-                        .push((format!("{text} · {}", worker.task_id), None));
-                }
-            }
+        self.rows = project_tree::rows(&self.model, &self.view);
+    }
+
+    fn status(&self) -> Option<&'static str> {
+        match &self.source {
+            SourceView::Connecting if self.rows.is_empty() => Some(" Reading hc…"),
+            SourceView::Unavailable(_) => Some(" hc unavailable"),
+            _ => None,
         }
     }
 
-    pub(super) fn toggle_fold(&mut self, fold: Fold) {
-        let (index, folded) = match fold {
-            Fold::Project(index) => (index, &mut self.project_folded),
-            Fold::Supervisor(index) => (index, &mut self.supervisor_folded),
-            Fold::Others => {
-                self.show_others = !self.show_others;
-                return;
-            }
-        };
-        let SourceView::Online(snapshot) = &self.source else {
-            return;
-        };
-        if let Some(project) = snapshot.projects.get(index) {
-            if !folded.remove(&project.project_id) {
-                folded.insert(project.project_id.clone());
-            }
-            self.rebuild_rows();
-        }
+    fn execution(&self, target: &project_tree::TerminalRef) -> Option<TerminalExecution> {
+        let execution = self.model.find(target)?.execution.as_ref()?;
+        Some(TerminalExecution {
+            owner_core_id: execution.owner_core_id.clone(),
+            terminal_address: execution.terminal_address.clone(),
+            holder_instance: execution.holder_instance.clone(),
+            program_instance: execution.program_instance.clone(),
+        })
     }
 }
 
@@ -299,99 +160,15 @@ pub(super) fn render_sidebar(
         body.y += 1;
         body.height -= 1;
     }
+    hits.project_body = body;
     if !body.is_empty() {
-        // Project snapshots have no verified workspace binding yet.
-        let sources = state.endpoints.iter().filter_map(|endpoint| {
-            let source = if &endpoint.endpoint_id == state.active_endpoint_id {
-                snapshot.or(endpoint.snapshot.as_deref())
-            } else {
-                endpoint.snapshot.as_deref()
-            }?;
-            (!source.workspaces.is_empty()).then_some((endpoint.label.as_str(), &source.workspaces))
-        });
-        let has_others = sources.clone().next().is_some();
-        let show_others = has_others && state.projects.show_others;
-        let others_heading = if show_others {
-            " ▾ Others"
-        } else {
-            " ▸ Others"
-        };
-        let other_count = if show_others {
-            1 + sources
-                .clone()
-                .map(|(_, workspaces)| workspaces.len())
-                .sum::<usize>()
-        } else {
-            0
-        };
-        hits.project_body = body;
-        let row_count = state.projects.rows.len() + usize::from(has_others) + other_count;
-        hits.project_max_scroll = row_count.saturating_sub(usize::from(body.height));
-        let start = state.projects.scroll.min(hits.project_max_scroll);
-        let rows = state
-            .projects
-            .rows
-            .iter()
-            .map(|(text, fold)| (text.as_str(), None, *fold))
-            .chain(has_others.then_some((others_heading, None, Some(Fold::Others))))
-            .chain(show_others.then_some(("    No verified Project link", None, None)))
-            .chain(
-                sources
-                    .filter(|_| show_others)
-                    .flat_map(|(machine, workspaces)| {
-                        workspaces
-                            .iter()
-                            .map(move |workspace| (workspace.label.as_str(), Some(machine), None))
-                    }),
-            );
-        for (index, (text, machine, fold)) in rows.enumerate().skip(start).take(body.height.into())
-        {
-            let y = body.y + (index - start) as u16;
-            let other;
-            let text = if let Some(machine) = machine {
-                other = format!(
-                    " {}{} · {}",
-                    branch(index + 1 == row_count),
-                    display(text),
-                    display(machine)
-                );
-                &other
-            } else {
-                text
-            };
-            let clipped;
-            let text = if render::display_width(text) > body.width {
-                clipped = crate::ui::truncate_end(text, usize::from(body.width));
-                clipped.as_str()
-            } else {
-                text
-            };
-            let worker_target = state
-                .projects
-                .worker_targets
-                .get(&index)
-                .and_then(|execution| {
-                    execution_endpoint(state.endpoints, execution)
-                        .map(|endpoint| (endpoint, execution))
-                });
-            let style = if fold.is_some() {
-                Style::default().fg(palette.accent)
-            } else if worker_target.is_some() {
-                Style::default()
-                    .fg(palette.text)
-                    .add_modifier(Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(palette.text)
-            };
-            render::put_text(buffer, body.x, y, body.width, text, style);
-            let hit = Rect::new(body.x, y, body.width, 1);
-            if let Some(fold) = fold {
-                hits.project_folds.push((hit, fold));
-            } else if let Some((endpoint, execution)) = worker_target {
-                hits.project_workers
-                    .push((hit, endpoint.clone(), execution.clone()));
-            }
-        }
+        hits.project_tree = project_tree::render(
+            &state.projects.rows,
+            &state.projects.view,
+            body,
+            buffer,
+            &tree_palette(palette),
+        );
     }
     if config.mouse_capture && upper.height >= 2 {
         let attention = snapshot.is_some_and(super::global_menu::global_menu_attention);
@@ -476,6 +253,37 @@ impl ClientShellState {
         self.projects.open = !self.projects.open;
     }
 
+    /// Focus the pane running `execution`; the result handler opens it in
+    /// the focused workspace when no pane does.
+    fn focus_project_terminal(
+        &mut self,
+        execution: TerminalExecution,
+        outcome: &mut ClientShellInput,
+    ) {
+        let Some(endpoint) = execution_endpoint(&self.endpoints, &execution).cloned() else {
+            outcome.repaint |= self.push_endpoint_notice(
+                ClientEndpointNoticeKind::Unsupported,
+                "project-focus",
+                "Terminal unavailable",
+                "No connected server can show this terminal.",
+            );
+            return;
+        };
+        if endpoint == self.active_endpoint_id {
+            self.push_endpoint_method_with_kind(
+                crate::api::schema::Method::PaneFocusExecution(execution.clone()),
+                PendingEndpointKind::ProjectFocus { execution },
+                outcome,
+            );
+        } else {
+            self.focus_or_activate(
+                endpoint,
+                ClientEndpointFocusTarget::Execution(execution),
+                outcome,
+            );
+        }
+    }
+
     pub(super) fn project_mouse(
         &mut self,
         mouse: MouseEvent,
@@ -492,53 +300,37 @@ impl ClientShellState {
             outcome.repaint = true;
             return true;
         }
-        if !contains(self.hits.project_body, point) {
+        let inside = self.projects.open && contains(self.hits.project_body, point);
+        if !inside {
+            // Clear hover when the pointer leaves, but let others take the event.
+            if self.projects.view.pointer.is_some()
+                && matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+            {
+                let out = project_tree::on_mouse(
+                    &mut self.projects.view,
+                    &self.hits.project_tree,
+                    mouse,
+                    0,
+                );
+                outcome.repaint |= out.repaint;
+            }
             return false;
         }
-        match mouse.kind {
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let start = self.projects.scroll.min(self.hits.project_max_scroll);
-                self.projects.scroll = if mouse.kind == MouseEventKind::ScrollDown {
-                    (start + self.config.mouse_scroll_lines).min(self.hits.project_max_scroll)
-                } else {
-                    start.saturating_sub(self.config.mouse_scroll_lines)
-                };
-                outcome.repaint |= self.projects.scroll != start;
-            }
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((_, fold)) = self
-                    .hits
-                    .project_folds
-                    .iter()
-                    .find(|(rect, _)| contains(*rect, point))
-                {
-                    self.projects.toggle_fold(*fold);
-                    outcome.repaint = true;
-                } else if matches!(self.projects.source, SourceView::Online(_)) {
-                    if let Some((_, endpoint, execution)) = self
-                        .hits
-                        .project_workers
-                        .iter()
-                        .find(|(rect, _, execution)| {
-                            contains(*rect, point)
-                                && self
-                                    .projects
-                                    .worker_targets
-                                    .values()
-                                    .any(|target| target == execution)
-                        })
-                        .cloned()
-                    {
-                        self.focus_or_activate(
-                            endpoint,
-                            ClientEndpointFocusTarget::Execution(execution),
-                            outcome,
-                        );
-                    }
-                }
-            }
-            _ => return false,
+        let out = project_tree::on_mouse(
+            &mut self.projects.view,
+            &self.hits.project_tree,
+            mouse,
+            self.config.mouse_scroll_lines,
+        );
+        outcome.repaint |= out.repaint;
+        if out.rows_changed {
+            self.projects.rebuild_rows();
         }
-        true
+        if let Some(project_tree::Action::Focus(target)) = out.action {
+            if let Some(execution) = self.projects.execution(&target) {
+                self.focus_project_terminal(execution, outcome);
+            }
+        }
+        out.handled || matches!(mouse.kind, MouseEventKind::Down(_))
     }
 }

@@ -119,13 +119,7 @@ pub(super) struct ShellHitMap {
     pub(super) global_launcher: Rect,
     pub(super) project_switch: Rect,
     pub(super) project_body: Rect,
-    pub(super) project_max_scroll: usize,
-    pub(super) project_folds: Vec<(Rect, project_sidebar::Fold)>,
-    pub(super) project_workers: Vec<(
-        Rect,
-        ClientEndpointId,
-        crate::api::schema::TerminalExecution,
-    )>,
+    pub(super) project_tree: project_tree::Hits,
     pub(super) notification_toast: Rect,
     pub(super) global_menu_rows: Vec<(Rect, usize)>,
     pub(super) context_menu_rows: Vec<(Rect, usize)>,
@@ -657,6 +651,10 @@ impl ClientShellOverlay {
 
 #[derive(Debug)]
 pub(super) enum PendingEndpointKind {
+    /// Focus a Projects terminal's pane; with none, open it in the focused workspace.
+    ProjectFocus {
+        execution: crate::api::schema::TerminalExecution,
+    },
     Generic,
     ProductAnnouncementDismiss {
         version: String,

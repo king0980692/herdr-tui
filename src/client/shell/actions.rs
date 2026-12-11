@@ -557,6 +557,29 @@ impl ClientShellState {
         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
             return self.complete_link_hover(target, result);
         }
+        if let (PendingEndpointKind::ProjectFocus { execution }, Err(error)) =
+            (&pending.kind, &result)
+        {
+            if error.code.as_deref() == Some("pane_not_found") {
+                let workspace_id = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.focused_workspace_id.clone());
+                if let Some(workspace_id) = workspace_id {
+                    let mut outcome = ClientShellInput::default();
+                    self.push_endpoint_method(
+                        crate::api::schema::Method::PanePresentExecution(
+                            crate::api::schema::PanePresentExecutionParams {
+                                workspace_id,
+                                execution: execution.clone(),
+                            },
+                        ),
+                        &mut outcome,
+                    );
+                    return (outcome.repaint, outcome.actions);
+                }
+            }
+        }
         if result.is_ok() {
             let timeout_key = ClientEndpointNoticeKey {
                 boot_id: boot_id.to_owned(),
@@ -608,7 +631,7 @@ impl ClientShellState {
             }
         }
         match pending.kind {
-            PendingEndpointKind::Generic => {}
+            PendingEndpointKind::Generic | PendingEndpointKind::ProjectFocus { .. } => {}
             PendingEndpointKind::PaneLinkResolve { .. } => unreachable!("handled above"),
             PendingEndpointKind::ProductAnnouncementDismiss { version, id } => {
                 return match result {

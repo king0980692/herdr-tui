@@ -487,32 +487,19 @@ Sidebar row settings affect only the expanded desktop sidebar. Collapsed and mob
 
 ### Read-only Projects view
 
-In the expanded desktop sidebar, click `[View]` above `menu` to switch between the machine or space list and Projects. With the sidebar expanded, you can also press the configured prefix followed by `Shift+V` if that chord is free. Click a Project or Supervisor heading to fold its rows. **Others** is collapsed by default and lists workspaces without a verified Project link, including workspaces whose relationship is still unknown. Scroll to see more tasks and attempts. Switching views preserves your pane focus.
+In the expanded desktop sidebar, click `[View]` above `menu` to switch between the machine or space list and Projects. With the sidebar expanded, you can also press the configured prefix followed by `Shift+V` if that chord is free. Switching views preserves your pane focus.
 
-To enable automatic discovery, put `project-view.toml` next to the local client's `config.toml`. If you set `HERDR_CONFIG_PATH`, put the file next to that config instead. Connect Herdr to a trusted Supervisor reader once.
+Projects needs no setup. Herdr reads the live terminals of the local hc core, including those on machines that core reaches, about every two seconds and groups them as Project → Supervisor Run → Worker:
 
-```toml
-target = "operator@supervisor-host"
-executable = "/home/operator/.local/bin/pi-supervisor"
-config = "/home/operator/.config/pi-supervisor/projects-view.json"
-authorityId = "supervisor-home"
-epoch = "initial"
-```
+- A Supervisor Run is a terminal running `pi-supervisor`. Its Project is named after the directory that holds the run (`<project>/runs/<run>` or `<project>/<run>`).
+- A Worker is a terminal carrying the `psv.project` and `psv.task` labels that pi-supervisor sets. It joins the Run whose Supervisor works in the directory those labels identify.
+- Other terminals in a Run's work directory, such as repository shells and `hc attach` viewers, are folded under the Run as shells/viewers.
+- Runs whose Supervisor is no longer working and that have no Workers are hidden; click the hidden-runs row to show them.
+- **Other terminals** lists every remaining visible terminal by machine. Machine lists start folded.
 
-On the Supervisor host, create the reader's `projects-view.json` with the same authority and epoch and the directory that contains its runs:
+Claude and pi terminals show a Nerd Font icon in place of the program name.
 
-```json
-{
-  "schemaVersion": 1,
-  "authorityId": "supervisor-home",
-  "epoch": "initial",
-  "projectsRoot": "/home/operator/mle-bench-eval/runs"
-}
-```
-
-Set `executable` and `config` to absolute paths on the Supervisor host. The executable must support discovery with `project-view --config FILE` and have Node available to the non-interactive SSH session. The reader discovers direct child directories that have Supervisor state and reports their verified live Workers. The client uses your local SSH configuration and requires an already trusted host key and working non-interactive authentication. Existing single-Project registrations still work.
-
-Herdr polls about every 15 seconds, or every two seconds while the source reports a verified live Worker. Projects shows tasks with live Workers and their current hc status. When the last Worker finishes, the project drops out of the sidebar on the next successful poll. If the read fails, Herdr shows `Stale` with the last source timestamp and clears the live rows until the source recovers. The Supervisor keeps task and attempt history. Click a verified live Worker to focus its existing direct pane. Herdr checks the execution again before focusing it.
+Hover a row to see its terminal, program, status, title, and directory below the tree. Click a terminal to focus the pane showing it; if no pane shows it, Herdr opens it in a new tab in the focused workspace. Clicking needs the terminal's hc execution identity, which requires an hc that supports `terminal.identity` on the machine that runs the terminal. Terminals on machines with an older hc can be hovered but not opened. Click a Project, Run, or machine row to fold it, and scroll to see more. If the local hc core is unreachable, Projects shows `hc unavailable` above the last tree it read.
 
 ## Notifications
 

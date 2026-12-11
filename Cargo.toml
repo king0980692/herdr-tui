@@ -31,13 +31,15 @@ native-entry = ["files-dock"]
 files-dock = ["dep:herdr-sidebar"]
 
 [workspace]
-members = ["crates/ghostty-vt"]
-default-members = [".", "crates/ghostty-vt"]
+members = ["crates/ghostty-vt", "crates/project-tree"]
+default-members = [".", "crates/ghostty-vt", "crates/project-tree"]
 
 [dependencies]
 # The files dock's sidebar (herdr-tui only, `files-dock`).
 herdr-sidebar = { git = "https://github.com/king0980692/herdr-sidebar", rev = "fed0a598085677586fe38133e0f75850491b3e97", optional = true }
 ghostty-vt = { path = "crates/ghostty-vt" }
+# The Projects sidebar's tree over hc's live terminals.
+project-tree = { path = "crates/project-tree" }
 base64 = "0.22.1"
 bincode = { version = "2", features = ["serde"] }
 bytes = "1"
