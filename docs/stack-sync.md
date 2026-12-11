@@ -32,6 +32,23 @@ On macOS, the timer is a LaunchAgent attached to a logged-in user's GUI session.
 - **Runtimes:** pins are minimum approved versions; Pi, Pi-Bolt and Claude may follow upstream (see below). Newer installations are kept; this runner does not downgrade tools or replace an installation owned by another package manager. A version is reported as updated only after the active binary is checked.
 - **Magpie:** use the shared gateway for a consistent catalog, account pool and usage view. Only its central instance self-updates through the runner. The runner never transfers sign-ins, API keys, sessions, or account databases.
 
+## Neovim
+
+Two components run after `dotfiles`, and only when it is `ok`:
+
+- **`nvim-plugins`:** vim.pack reads `nvim/nvim-pack-lock.json` only when it first installs a plugin. After that it leaves the checkout wherever it is, so installed plugins drift. The runner reads the *committed* lock (`origin/main`, never the working copy) and moves each installed plugin under `~/.local/share/nvim/site/pack/core/opt/<name>` to the locked rev as a detached checkout, fetching that commit when it is missing.
+  - Plugins that are not in the lock, or not installed, are left alone.
+  - A checkout is preserved and reported as held if it is a symlink, its `origin` differs from the lock's `src`, it has modified tracked files, or its HEAD is a local commit. The other plugins still move.
+  - Build steps such as `cargo build` do not run on checkout. Lock only plugins that need no build step, or rebuild them yourself.
+- **`neovim`:** when the shared mise config asks for `neovim = "nightly"`, the runner keeps the installed nightly on the build named by Neovim's rolling `nightly` tag. mise never refreshes an installed nightly itself, which is why hosts ended up on different builds.
+  - The tag is read with `git ls-remote` and cached for 3 hours in `upstream.json`, so no GitHub API quota is used.
+  - It is compared with the `+g<hash>` in `nvim --version`. On a mismatch, `mise install --force neovim@nightly` runs, after the same 6 GiB disk check, and the new hash is verified.
+  - While any `nvim` process is running from that install, the reinstall waits and the component reports `pending`. Replacing the runtime under an open editor would break it, and running editors are never restarted.
+  - The tag can move before its archives are uploaded. If a reinstall still produces the old build, that attempt is recorded and the component holds until the tag moves again, instead of downloading every 30 minutes.
+  - A fixed version in the shared config, such as `neovim = "0.13.0"`, is left to the shared tool install instead.
+
+vim.pack also rewrites the lock: it appends an entry for every plugin the committed lock leaves out, which makes the dotfiles checkout dirty. When an incoming commit changes the lock, `dotfiles` normally holds on that overlap. It goes ahead instead when the working lock keeps every committed entry byte-for-byte and only adds plugins. In that case it saves a copy in `backups/<time>/nvim/nvim-pack-lock.json`, restores the committed lock, and fast-forwards; vim.pack writes the extra entries again on its next start. Any changed or removed committed entry is treated as your edit, and the sync holds as before. To stop the churn, commit the full lock so every plugin is pinned.
+
 ## Harness tracks
 
 `scripts/stack-tracks.json` is published with each release. It names what Pi, Pi-Bolt and Claude follow:

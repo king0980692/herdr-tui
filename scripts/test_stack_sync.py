@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -200,6 +201,157 @@ class StackSync(unittest.TestCase):
                 run.assert_called_once()
             with patch.object(stack, 'BIN', Path(root)), patch.object(stack, 'run', return_value=b'2.1.300 (Claude Code)'):
                 self.assertEqual(stack.harness(False, 'claude', '2.1.341', ['claude']), 'would update to 2.1.341')
+
+    def test_only_a_lock_that_vim_pack_extended_counts_as_regenerated(self):
+        entry = {'rev': 'a' * 40, 'src': 'https://github.com/o/a'}
+        committed = json.dumps({'plugins': {'a': entry}}).encode()
+        extended = json.dumps({'plugins': {'a': entry, 'b': {'rev': 'b' * 40, 'src': 'https://github.com/o/b'}}}).encode()
+        self.assertTrue(stack.lock_only_grew(committed, extended))
+        for edited in ({'plugins': {'a': {**entry, 'rev': 'c' * 40}}}, {'plugins': {}}, {'plugins': {'a': entry}, 'v': 2}):
+            self.assertFalse(stack.lock_only_grew(committed, json.dumps(edited).encode()))
+        self.assertFalse(stack.lock_only_grew(committed, b'{"plugins": '))
+
+    def test_dotfiles_restores_a_vim_pack_lock_only_to_unblock_a_fast_forward(self):
+        entry = {'rev': 'a' * 40, 'src': 'https://github.com/o/a'}
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            upstream, config = root / 'upstream', root / 'config'
+            sh = lambda *a, cwd=upstream: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *a], cwd=cwd, check=True, capture_output=True)
+            upstream.mkdir()
+            sh('init', '-q', '-b', 'main')
+            lock = upstream / 'nvim/nvim-pack-lock.json'
+            lock.parent.mkdir()
+            lock.write_text(json.dumps({'plugins': {'a': entry}}))
+            sh('add', '.')
+            sh('commit', '-qm', 'lock')
+            sh('clone', '-q', str(upstream), str(config), cwd=root)
+            lock.write_text(json.dumps({'plugins': {'a': entry, 'c': entry}}))
+            sh('commit', '-qam', 'lock c')
+            real_git = stack.git
+
+            def git(*args, **kwargs):
+                return b'https://github.com/king0980692/dotfile\n' if args[:2] == ('remote', 'get-url') else real_git(*args, **kwargs)
+
+            working = config / stack.NVIM_LOCK
+            with patch.multiple(stack, CONFIG=config, STATE=root / 'state', git=git):
+                working.write_text(json.dumps({'plugins': {'a': {**entry, 'rev': 'b' * 40}}}))
+                with self.assertRaisesRegex(stack.Held, 'overlap: nvim/nvim-pack-lock.json'):
+                    stack.dotfiles(True)
+                vim_pack = json.dumps({'plugins': {'a': entry, 'z': entry}})
+                working.write_text(vim_pack)
+                self.assertIn('would restore', stack.dotfiles(False))
+                self.assertEqual(working.read_text(), vim_pack)
+                head = stack.dotfiles(True)
+                self.assertEqual(head, real_git('rev-parse', 'origin/main').strip().decode())
+                self.assertIn('"c"', working.read_text())
+                backups = list((root / 'state/backups').rglob('nvim-pack-lock.json'))
+                self.assertEqual([b.read_text() for b in backups], [vim_pack])
+
+    def test_plugins_move_to_the_committed_lock_and_keep_local_changes(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            sh = lambda *a, cwd: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', *a], cwd=cwd, check=True, capture_output=True).stdout.decode().strip()
+            upstream = root / 'upstream'
+            upstream.mkdir()
+            sh('init', '-q', '-b', 'master', cwd=upstream)
+            revs = []
+            for n in range(2):
+                (upstream / 'plugin.lua').write_text(str(n))
+                sh('add', '.', cwd=upstream)
+                sh('commit', '-qm', str(n), cwd=upstream)
+                revs.append(sh('rev-parse', 'HEAD', cwd=upstream))
+            pack = root / 'pack'
+            for name in ('old', 'edited', 'current'):
+                sh('clone', '-q', str(upstream), str(pack / name), cwd=root)
+                sh('remote', 'set-url', 'origin', f'https://github.com/o/{name}.git', cwd=pack / name)
+                sh('checkout', '-q', '--detach', revs[1] if name == 'current' else revs[0], cwd=pack / name)
+            (pack / 'edited/plugin.lua').write_text('mine')
+            config = root / 'config'
+            config.mkdir()
+            sh('init', '-q', '-b', 'main', cwd=config)
+            lock = {name: {'rev': revs[1], 'src': f'https://github.com/o/{name}'} for name in ('old', 'edited', 'current', 'absent')}
+            lock['../escape'] = {'rev': revs[1], 'src': 'https://github.com/o/x'}
+            (config / 'nvim').mkdir()
+            (config / stack.NVIM_LOCK).write_text(json.dumps({'plugins': lock}))
+            sh('add', '.', cwd=config)
+            sh('commit', '-qm', 'lock', cwd=config)
+            sh('update-ref', 'refs/remotes/origin/main', 'HEAD', cwd=config)
+            with patch.multiple(stack, CONFIG=config, NVIM_PACK=pack):
+                with self.assertRaisesRegex(stack.Held, 'would move .*preserved: ../escape .*edited \\(local changes\\)'):
+                    stack.nvim_plugins(False)
+                self.assertEqual(sh('rev-parse', 'HEAD', cwd=pack / 'old'), revs[0])
+                with self.assertRaisesRegex(stack.Held, '1 at lock; old ' + revs[0][:7] + '→' + revs[1][:7] + '; 1 not installed'):
+                    stack.nvim_plugins(True)
+                self.assertEqual(sh('rev-parse', 'HEAD', cwd=pack / 'old'), revs[1])
+                self.assertEqual(sh('rev-parse', 'HEAD', cwd=pack / 'edited'), revs[0])
+                self.assertEqual((pack / 'edited/plugin.lua').read_text(), 'mine')
+                (pack / 'edited/plugin.lua').write_text('0')
+                del lock['../escape']
+                (config / stack.NVIM_LOCK).write_text(json.dumps({'plugins': lock}))
+                sh('commit', '-qam', 'valid', cwd=config)
+                sh('update-ref', 'refs/remotes/origin/main', 'HEAD', cwd=config)
+                self.assertEqual(stack.nvim_plugins(True), f'4 locked: 2 at lock; edited {revs[0][:7]}→{revs[1][:7]}; 1 not installed')
+
+    def test_mise_neovim_and_nightly_build_parsing(self):
+        config = '[plugins]\nneovim = "https://x#y"\n\n[tools] # shared\nnode = "24"\nneovim = "nightly"\n'
+        self.assertEqual(stack.mise_neovim(config), 'nightly')
+        self.assertEqual(stack.mise_neovim('[tools]\n"neovim" = { version = "0.13.0" }\n'), '0.13.0')
+        self.assertIsNone(stack.mise_neovim('[env]\nneovim = "nightly"\n'))
+        self.assertEqual(stack.nightly_build('NVIM v0.14.0-dev-7+gce8cd8c45a\nBuild type: Release'), 'ce8cd8c45a')
+        self.assertIsNone(stack.nightly_build('NVIM v0.13.0\n'))
+
+    def test_upstream_nightly_reads_the_tag_and_keeps_the_last_answer(self):
+        sha = 'ce8cd8c45a879d655e87234c019300baab80442c'
+        with tempfile.TemporaryDirectory() as root, patch.object(stack, 'STATE', Path(root)):
+            with patch.object(stack, 'run', side_effect=stack.Held('offline')), self.assertRaisesRegex(stack.Held, 'unknown upstream'):
+                stack.upstream_nightly(now=1000)
+            with patch.object(stack, 'run', return_value=f'{sha}\trefs/tags/nightly\n'.encode()):
+                self.assertEqual(stack.upstream_nightly(now=1000), sha)
+            with patch.object(stack, 'run', side_effect=AssertionError('cached')):
+                self.assertEqual(stack.upstream_nightly(now=1000 + stack.UPSTREAM_TTL - 1), sha)
+            with patch.object(stack, 'run', return_value=b'garbage'):
+                self.assertEqual(stack.upstream_nightly(now=1000 + stack.UPSTREAM_TTL + 1), sha)
+
+    def test_nightly_neovim_reinstalls_once_per_upstream_build_and_never_under_a_running_editor(self):
+        target = 'ce8cd8c45a879d655e87234c019300baab80442c'
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'mise').mkdir()
+            (root / 'mise/config.toml').write_text('[tools]\nneovim = "nightly"\n')
+            install = root / 'installs/neovim/nightly'
+            state = {'build': '0123456789', 'after': 'ce8cd8c45a', 'installs': 0}
+
+            def run(*argv, **kwargs):
+                if argv[1:] == ('-C', stack.HOME, 'where', 'neovim@nightly'):
+                    return str(install).encode()
+                if argv[-1] == '--version':
+                    return f"NVIM v0.14.0-dev-7+g{state['build']}\n".encode()
+                if 'install' in argv:
+                    state['installs'] += 1
+                    state['build'] = state['after']
+                    return b''
+                raise AssertionError(argv)
+
+            shared = lambda *args, **kwargs: b'[tools]\nneovim = "nightly"\n'
+            with patch.multiple(stack, CONFIG=root, STATE=root / 'state', git=shared, run=run), \
+                    patch.object(stack, 'upstream_nightly', return_value=target):
+                self.assertEqual(stack.neovim(False), 'would reinstall nightly 0123456789→ce8cd8c45a')
+                with patch.object(stack, 'processes_under', return_value=2):
+                    self.assertIn('pending until 2 running nvim', stack.neovim(True))
+                self.assertEqual(state['installs'], 0)
+                with patch.object(stack, 'processes_under', return_value=0):
+                    self.assertEqual(stack.neovim(True), 'updated nightly 0123456789→ce8cd8c45a')
+                    self.assertEqual(stack.neovim(True), 'nightly ce8cd8c45a')
+                    # The tag moved before its archives: one attempt, then held until it moves again.
+                    state['build'] = state['after'] = '0123456789'
+                    with self.assertRaisesRegex(stack.Held, 'got 0123456789'):
+                        stack.neovim(True)
+                    with self.assertRaisesRegex(stack.Held, 'waiting for the next nightly'):
+                        stack.neovim(True)
+                self.assertEqual(state['installs'], 2)
+            pinned = lambda *args, **kwargs: b'[tools]\nneovim = "0.13.0"\n'
+            with patch.multiple(stack, CONFIG=root, git=pinned):
+                self.assertIn('0.13.0 from the shared mise config', stack.neovim(True))
 
 
 if __name__ == '__main__':

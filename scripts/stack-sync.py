@@ -319,13 +319,250 @@ def dotfiles(apply):
         raise Held(f'local commits ({ahead} ahead, {behind} behind); no automatic merge')
     incoming = git('diff', '--name-only', '-z', 'HEAD', 'origin/main').split(b'\0')
     local = git('diff', '--name-only', '-z', 'HEAD').split(b'\0') + git('ls-files', '--others', '-z', '--exclude-standard').split(b'\0')
-    overlap = sorted({os.fsdecode(p) for p in local if p and touched(p, incoming)})
+    overlap = {os.fsdecode(p) for p in local if p and touched(p, incoming)}
+    regenerated = vim_pack_regenerated() if NVIM_LOCK in overlap else None
+    if regenerated:
+        overlap.discard(NVIM_LOCK)
     if overlap:
-        raise Held('local changes overlap: ' + ', '.join(overlap[:12]))
+        raise Held('local changes overlap: ' + ', '.join(sorted(overlap)[:12]))
     if not apply:
-        return f'would fast-forward {behind} commit(s)'
+        return f'would fast-forward {behind} commit(s)' + ('; would restore the vim.pack-extended lock' if regenerated else '')
+    if regenerated:
+        # Only entries vim.pack appended for unlocked plugins are dropped; it
+        # writes them again on the next start. A copy is kept anyway.
+        stamp = dt.datetime.now().strftime('%Y%m%dT%H%M%S')
+        publish(STATE / 'backups' / stamp / NVIM_LOCK, regenerated)
+        git('checkout', 'HEAD', '--', NVIM_LOCK)
     git('-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', '--no-edit', 'origin/main', timeout=60)
     return git('rev-parse', 'HEAD').strip().decode()
+
+
+NVIM_LOCK = 'nvim/nvim-pack-lock.json'
+NVIM_PACK = Path(os.environ.get('XDG_DATA_HOME') or HOME / '.local/share') / 'nvim/site/pack/core/opt'
+PLUGIN_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*')
+
+
+def pack_lock(payload):
+    """A vim.pack lock and its plugin entries; ValueError when it is not one."""
+    lock = json.loads(payload)
+    plugins = lock.get('plugins') if isinstance(lock, dict) else None
+    if not isinstance(plugins, dict):
+        raise ValueError('not a vim.pack lock')
+    return lock, plugins
+
+
+def lock_only_grew(committed, working):
+    """True when `working` keeps every committed entry exactly and only adds
+    plugins: what vim.pack writes for plugins the committed lock leaves out."""
+    try:
+        old, old_plugins = pack_lock(committed)
+        new, new_plugins = pack_lock(working)
+    except (ValueError, TypeError):
+        return False
+    rest = lambda lock: {k: v for k, v in lock.items() if k != 'plugins'}
+    return rest(old) == rest(new) and all(new_plugins.get(name) == entry for name, entry in old_plugins.items())
+
+
+def vim_pack_regenerated():
+    """The working lock's bytes when vim.pack only appended to it, else None."""
+    path = CONFIG / NVIM_LOCK
+    try:
+        if path.is_symlink():
+            return None
+        working = path.read_bytes()
+        committed = git('show', 'HEAD:' + NVIM_LOCK)
+    except (OSError, Held):
+        return None
+    return working if lock_only_grew(committed, working) else None
+
+
+def same_source(url, src):
+    clean = lambda u: re.sub(r'\.git$', '', u.strip().rstrip('/'))
+    return clean(url) == clean(src)
+
+
+def align_plugin(path, rev, src, apply):
+    """Move one installed vim.pack checkout to `rev`. None when it is there."""
+    def pgit(*args, **kwargs):
+        return run('git', '-C', path, *args, env=GIT_ENV, **kwargs)
+    if path.is_symlink() or not (path / '.git').exists():
+        raise Held('not a vim.pack git checkout')
+    if not same_source(pgit('remote', 'get-url', 'origin').decode(errors='replace'), src):
+        raise Held('origin differs from the lock')
+    head = pgit('rev-parse', 'HEAD').strip().decode()
+    if head == rev:
+        return None
+    if pgit('status', '--porcelain', '--untracked-files=no').strip():
+        raise Held('local changes')
+    if not pgit('for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/remotes', 'refs/tags').strip():
+        raise Held('local commits')
+    move = f'{head[:7]}→{rev[:7]}'
+    if not apply:
+        return 'would move ' + move
+    try:
+        pgit('cat-file', '-e', rev + '^{commit}')
+    except Held:
+        pgit('fetch', '--no-tags', '--quiet', 'origin', rev, timeout=120)
+    # Partial clones fetch blobs during checkout, so it needs the network too.
+    pgit('-c', 'core.hooksPath=/dev/null', '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', rev, timeout=120)
+    if pgit('rev-parse', 'HEAD').strip().decode() != rev:
+        raise Held('checkout did not reach the lock revision')
+    return move
+
+
+def nvim_plugins(apply):
+    """Bring installed plugins to the committed vim.pack lock. vim.pack itself
+    reads the lock only on first install. Unlocked plugins are left alone."""
+    if git('rev-parse', 'HEAD').strip() != git('rev-parse', 'origin/main').strip():
+        raise Held('dotfiles are not on the published revision')
+    try:
+        payload = git('show', 'origin/main:' + NVIM_LOCK)
+    except Held:
+        return 'no committed vim.pack lock'
+    try:
+        _, plugins = pack_lock(payload)
+    except ValueError as error:
+        raise Held('committed vim.pack lock is invalid') from error
+    moved, blocked, current, missing = [], [], 0, 0
+    for name, entry in sorted(plugins.items()):
+        rev = entry.get('rev') if isinstance(entry, dict) else None
+        src = entry.get('src') if isinstance(entry, dict) else None
+        if not (PLUGIN_NAME.fullmatch(name) and isinstance(rev, str) and re.fullmatch(r'[0-9a-f]{40}', rev)
+                and isinstance(src, str) and src.startswith('https://')):
+            blocked.append(f'{name} (invalid lock entry)')
+            continue
+        path = NVIM_PACK / name
+        if not path.exists() and not path.is_symlink():
+            missing += 1  # vim.pack installs it at the lock revision on first use.
+            continue
+        try:
+            change = align_plugin(path, rev, src, apply)
+        except (Held, OSError, subprocess.TimeoutExpired) as error:
+            blocked.append(f'{name} ({error if isinstance(error, Held) else type(error).__name__})')
+            continue
+        if change:
+            moved.append(f'{name} {change}')
+        else:
+            current += 1
+    detail = f'{len(plugins)} locked: {current} at lock'
+    if moved:
+        detail += '; ' + ', '.join(moved)
+    if missing:
+        detail += f'; {missing} not installed'
+    if blocked:
+        raise Held(detail + '; preserved: ' + ', '.join(blocked))
+    return detail
+
+
+def mise_neovim(text):
+    """The neovim version a mise config's [tools] table requests, or None."""
+    section = None
+    for line in text.splitlines():
+        header = re.match(r'\s*\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$', line)
+        if header:
+            section = header.group(1)
+            continue
+        if section == 'tools':
+            found = re.match(r'\s*"?neovim"?\s*=\s*(?:"([^"]*)"|\{[^}]*\bversion\s*=\s*"([^"]*)")', line)
+            if found:
+                return found.group(1) if found.group(1) is not None else found.group(2)
+    return None
+
+
+def nightly_build(text):
+    found = re.search(r'^NVIM v\S*?\+g([0-9a-f]{7,40})\b', text, re.M)
+    return found.group(1) if found else None
+
+
+def upstream_nightly(now=None):
+    """The commit Neovim's rolling nightly tag names, cached like upstream_latest."""
+    now = time.time() if now is None else now
+    path = STATE / 'upstream.json'
+    try:
+        cache = json.loads(path.read_text())
+        cache = cache if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        cache = {}
+    entry = cache.get('neovim-nightly') if isinstance(cache.get('neovim-nightly'), dict) else {}
+    cached = entry.get('commit') if isinstance(entry.get('commit'), str) and re.fullmatch(r'[0-9a-f]{40}', entry['commit']) else None
+    if cached and 0 <= now - float(entry.get('at') or 0) < UPSTREAM_TTL:
+        return cached
+    try:
+        listing = run('git', 'ls-remote', 'https://github.com/neovim/neovim', 'refs/tags/nightly', env=GIT_ENV, timeout=30)
+        refs = {ref: sha for sha, ref in (line.split('\t', 1) for line in listing.decode().splitlines() if '\t' in line)}
+        found = refs.get('refs/tags/nightly^{}') or refs.get('refs/tags/nightly') or ''
+    except (Held, OSError, ValueError, subprocess.TimeoutExpired):
+        found = ''
+    if not re.fullmatch(r'[0-9a-f]{40}', found):
+        if cached:
+            return cached
+        raise Held('Neovim nightly unknown upstream; nothing changed')
+    cache['neovim-nightly'] = {'commit': found, 'at': now}
+    publish(path, (json.dumps(cache, indent=2) + '\n').encode())
+    return found
+
+
+def processes_under(root):
+    """How many running processes execute a file inside `root`."""
+    prefix = str(Path(root).resolve()) + os.sep
+    proc = Path('/proc')
+    if platform.system() == 'Linux' and proc.is_dir():
+        count = 0
+        for entry in proc.iterdir():
+            if entry.name.isdigit():
+                try:
+                    count += os.readlink(entry / 'exe').startswith(prefix)
+                except OSError:
+                    continue
+        return count
+    listing = run('ps', '-axo', 'comm=', timeout=15).decode(errors='replace')
+    return sum(1 for line in listing.splitlines() if line.strip().startswith(prefix))
+
+
+def neovim(apply):
+    """Keep a `nightly` Neovim on the build upstream's nightly tag names. mise
+    never refreshes an installed nightly by itself, so hosts drift apart."""
+    spec = mise_neovim(git('show', 'origin/main:mise/config.toml').decode(errors='replace'))
+    if spec is None:
+        return 'not in the shared mise config'
+    if spec != 'nightly':
+        return f'{spec} from the shared mise config; installed with the shared tool list'
+    if mise_neovim((CONFIG / 'mise/config.toml').read_text(errors='replace')) != 'nightly':
+        raise Held('local mise config requests a different neovim')
+    mise = BIN / 'mise'
+    try:
+        install = Path(run(mise, '-C', HOME, 'where', 'neovim@nightly', timeout=30).decode().strip())
+    except Held:
+        return 'nightly not installed; no bootstrap attempted'
+    exe = install / 'bin/nvim'
+    build = nightly_build(run(exe, '--version', timeout=15).decode(errors='replace'))
+    if not build:
+        raise Held('could not identify the installed nightly build')
+    target = upstream_nightly()
+    if target.startswith(build):
+        return f'nightly {build}'
+    marker = STATE / 'neovim-nightly.json'
+    try:
+        tried = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        tried = {}
+    if isinstance(tried, dict) and tried.get('target') == target and tried.get('got') == build:
+        # The tag can move before its archives are uploaded; retry when it moves again.
+        raise Held(f'reinstall for {target[:10]} still gave {build}; waiting for the next nightly')
+    if not apply:
+        return f'would reinstall nightly {build}→{target[:10]}'
+    running = processes_under(install)
+    if running:
+        # Reinstalling replaces the runtime files an open editor still loads.
+        return f'nightly {build}; {target[:10]} pending until {running} running nvim process(es) exit'
+    if shutil.disk_usage(HOME).free < 6 * 1024**3:
+        raise Held('less than 6 GiB free; installer skipped')
+    run(mise, '-C', HOME, 'install', '--force', 'neovim@nightly', timeout=600)
+    after = nightly_build(run(exe, '--version', timeout=15).decode(errors='replace'))
+    if not after or not target.startswith(after):
+        publish(marker, json.dumps({'target': target, 'got': after}).encode())
+        raise Held(f'reinstalled nightly; got {after}, not {target[:10]}')
+    return f'updated nightly {build}→{after}'
 
 
 def previous_copy(path, content):
@@ -841,6 +1078,13 @@ def main():
                 raise Held('dotfiles sync held; extension sync skipped')
             return extensions(args.apply)
 
+        def after_dotfiles(action):
+            def gated():
+                if result['components']['dotfiles']['state'] != 'ok':
+                    raise Held('dotfiles sync held; skipped')
+                return action(args.apply)
+            return gated
+
         actions = {
             'herdr-tui': herdr_action,
             'hc': lambda: project_core(args.apply, release) if release is not None else 'release verification held',
@@ -848,6 +1092,8 @@ def main():
             'pi-supervisor': lambda: project_controller(args.apply, release) if release is not None else 'release verification held',
             'dotfiles': lambda: dotfiles(args.apply),
             'extensions': extension_action,
+            'nvim-plugins': after_dotfiles(nvim_plugins),
+            'neovim': after_dotfiles(neovim),
             'mise': lambda: harness(verified_apply(), 'mise', pins['mise'], [mise, 'self-update', '--yes', '--no-plugins', pins['mise']]),
             'pi': lambda: tracked('pi', lambda t: harness(verified_apply(), 'pi', t, [mise, '-C', HOME, 'install', 'pi@' + t], local_only=False)),
             'codex': lambda: harness(verified_apply(), 'codex', pins['codex'], [mise, '-C', HOME, 'install', 'aqua:openai/codex@' + pins['codex']], local_only=False),
