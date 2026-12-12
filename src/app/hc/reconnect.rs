@@ -394,12 +394,11 @@ impl App {
                     changed = true;
                 }
                 Err(error) => {
-                    // The files dock is gone from the core: a new one starts
-                    // in its place when it may (retrying would never attach).
-                    if self.is_session_terminal(&recovered.id)
-                        && (error.kind() == std::io::ErrorKind::NotFound
-                            || error.to_string().contains("\"not_found\""))
-                    {
+                    // The files dock is gone from the core, or still listed
+                    // there as finished (its machine restarted): a new one
+                    // starts in its place when it may (retrying would never
+                    // attach).
+                    if self.is_session_terminal(&recovered.id) && attach_never_succeeds(&error) {
                         self.hc_recovery.pending.remove(&recovered.id);
                         self.handle_session_terminal_exit(Instant::now(), true);
                         changed = true;
@@ -425,6 +424,17 @@ impl App {
         }
         changed
     }
+}
+/// Whether hc refused an attachment because the terminal ended, rather than
+/// because the source cannot be reached right now.
+fn attach_never_succeeds(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    let error = error.to_string();
+    ["\"kind\":\"not_found\"", "\"kind\":\"finished\""]
+        .iter()
+        .any(|kind| error.contains(kind))
 }
 fn tokens_match(a: &Option<Arc<()>>, b: &Option<Arc<()>>) -> bool {
     match (a, b) {

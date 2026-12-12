@@ -536,3 +536,51 @@ async fn hc_recovery_reattaches_the_files_dock_and_drops_one_gone_while_away() {
     tokio::join!(dropped, refuse);
     assert!(!gone.state.terminals.contains_key(&id));
 }
+
+/// The dock's machine restarted: its core still lists the dock, as finished,
+/// and refuses to attach it. Retrying would never end, so a new one starts.
+#[tokio::test]
+async fn hc_recovery_drops_a_files_dock_its_machine_restart_finished() {
+    let (factory, source) = TerminalFactory::test_source(None);
+    let mut app = app(factory);
+    let id = install_dock(&mut app);
+    let (client, mut server) = test_client();
+    publish(&source, 2, Some(client));
+    app.hc_source_changed(2);
+    app.run_hc_recovery(std::time::Instant::now());
+    let refuse = async {
+        subscribe(
+            &mut server,
+            json!([{"address":"t1","state":"finished","reason":"stopped_by_restart",
+                "cwd":"/remote","records":{}}]),
+        )
+        .await;
+        let request = rpc(&mut server).await;
+        assert_eq!(request["method"], "terminal.attach");
+        let refusal = Frame {
+            channel: 0,
+            kind: DATA,
+            payload: Bytes::from(
+                json!({"id":request["id"],"error":{"code":-32000,
+                    "message":"t1 has finished","data":{"kind":"finished",
+                    "hint":"read what it left: hc read t1"}}})
+                .to_string(),
+            ),
+        };
+        server.write_all(&refusal.encode().unwrap()).await.unwrap();
+    };
+    let dropped = async {
+        timeout(Duration::from_secs(2), async {
+            while app.state.session_terminal.is_some() {
+                let event = app.event_rx.recv().await.unwrap();
+                app.handle_internal_event(event);
+            }
+        })
+        .await
+        .expect("the finished dock was not dropped");
+    };
+    tokio::join!(dropped, refuse);
+    assert!(!app.state.terminals.contains_key(&id));
+    // Ended from outside, not a crash: a new one is due at once.
+    assert!(app.session_terminal_restart_deadline().is_some());
+}
