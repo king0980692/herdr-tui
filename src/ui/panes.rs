@@ -7,12 +7,10 @@ use ratatui::{
 };
 
 use super::scrollbar::{render_pane_scrollbar, should_show_scrollbar};
-#[cfg(test)]
-use super::text::display_width;
-use super::text::truncate_end;
+use super::text::{display_width, truncate_end};
 use crate::app::state::Palette;
 use crate::app::AppState;
-use crate::layout::{PaneId, PaneInfo};
+use crate::layout::{PaneId, PaneInfo, ZoomAxis};
 use crate::popup_size::resolve_popup_geometry;
 use crate::terminal::{TerminalRuntime, TerminalRuntimeRegistry};
 
@@ -57,6 +55,15 @@ fn zoomed_pane_borders(app: &AppState, multi_pane: bool) -> Borders {
     }
 }
 
+// Leave room for the padded marker and both corners without covering terminal text.
+fn with_zoom_title(borders: Borders, area: Rect, zoomed: bool) -> Borders {
+    if zoomed && area.width >= 10 && area.height > 1 {
+        borders | Borders::TOP
+    } else {
+        borders
+    }
+}
+
 /// Where a pane that is about to be created will sit in its tab.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum NewPanePlacement {
@@ -82,16 +89,16 @@ pub(crate) fn new_pane_terminal_size(
     area: Rect,
     placement: NewPanePlacement,
 ) -> (u16, u16) {
-    let laid_out = |panes: Vec<PaneInfo>, index: usize| {
+    let laid_out = |panes: Vec<PaneInfo>, index: usize, zoomed: bool| {
         let infos = apply_pane_chrome(
             panes,
             app.pane_borders,
             app.pane_gaps,
             app.pane_outer_borders,
         );
-        pane_inner_rect(infos[index].rect, infos[index].borders)
+        let info = &infos[index];
+        pane_inner_rect(info.rect, with_zoom_title(info.borders, info.rect, zoomed))
     };
-    // A lone pane has no neighbors, so its chrome matches a zoomed single pane.
     let alone = || pane_inner_rect(area, zoomed_pane_borders(app, false));
     let tab_for = |ws_idx: usize, pane: PaneId| {
         let ws = app.workspaces.get(ws_idx)?;
@@ -104,7 +111,8 @@ pub(crate) fn new_pane_terminal_size(
                 let panes = tab.visible_panes(area);
                 if tab.zoomed && panes.len() == 1 && tab.layout.focused() == pane {
                     let multi_pane = tab.layout.pane_count() > 1;
-                    return Some(pane_inner_rect(area, zoomed_pane_borders(app, multi_pane)));
+                    let borders = zoomed_pane_borders(app, multi_pane);
+                    return Some(pane_inner_rect(area, with_zoom_title(borders, area, true)));
                 }
                 let panes = if panes.iter().any(|info| info.id == pane) {
                     panes
@@ -112,10 +120,17 @@ pub(crate) fn new_pane_terminal_size(
                     tab.layout.panes(area)
                 };
                 let index = panes.iter().position(|info| info.id == pane)?;
-                Some(laid_out(panes, index))
+                Some(laid_out(
+                    panes,
+                    index,
+                    tab.zoomed && tab.layout.focused() == pane,
+                ))
             })
             .unwrap_or_else(alone),
-        NewPanePlacement::ZoomedOverlay => pane_inner_rect(area, zoomed_pane_borders(app, true)),
+        NewPanePlacement::ZoomedOverlay => {
+            let borders = zoomed_pane_borders(app, true);
+            pane_inner_rect(area, with_zoom_title(borders, area, true))
+        }
         NewPanePlacement::Split {
             ws_idx,
             target,
@@ -123,7 +138,7 @@ pub(crate) fn new_pane_terminal_size(
             ratio,
         } => tab_for(ws_idx, target)
             .and_then(|tab| tab.layout.panes_after_split(area, target, direction, ratio))
-            .map(|(panes, new_index)| laid_out(panes, new_index))
+            .map(|(panes, new_index)| laid_out(panes, new_index, false))
             .unwrap_or_else(alone),
     };
     new_terminal_size(app, pane_inner)
@@ -331,7 +346,8 @@ pub(super) fn resize_tab_panes(
         if let Some((terminal_id, rt)) =
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, focused_id)
         {
-            let pane_inner = pane_inner_rect(area, zoomed_pane_borders(app, multi_pane));
+            let borders = zoomed_pane_borders(app, multi_pane);
+            let pane_inner = pane_inner_rect(area, with_zoom_title(borders, area, true));
             let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
             if !app.direct_attach_resize_locks.contains(terminal_id) {
                 rt.resize(
@@ -351,7 +367,8 @@ pub(super) fn resize_tab_panes(
         app.pane_gaps,
         app.pane_outer_borders,
     ) {
-        let pane_inner = pane_inner_rect(info.rect, info.borders);
+        let borders = with_zoom_title(info.borders, info.rect, tab.zoomed && info.is_focused);
+        let pane_inner = pane_inner_rect(info.rect, borders);
 
         if let Some((terminal_id, rt)) =
             runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, info.id)
@@ -392,7 +409,7 @@ pub(super) fn compute_pane_infos_for_tab(
 
     if tab.zoomed && panes.len() == 1 {
         let focused_id = tab.layout.focused();
-        let borders = zoomed_pane_borders(app, multi_pane);
+        let borders = with_zoom_title(zoomed_pane_borders(app, multi_pane), area, true);
         let pane_inner = pane_inner_rect(area, borders);
         let mut inner_rect = pane_inner;
         let mut scrollbar_rect = None;
@@ -430,6 +447,7 @@ pub(super) fn compute_pane_infos_for_tab(
     );
 
     for info in &mut pane_infos {
+        info.borders = with_zoom_title(info.borders, info.rect, tab.zoomed && info.is_focused);
         let pane_inner = pane_inner_rect(info.rect, info.borders);
 
         let mut inner_rect = pane_inner;
@@ -525,7 +543,11 @@ pub(super) fn render_panes(
         return;
     };
     let ws_idx = target.workspace_index;
-    let Some(ws) = app.workspaces.get(ws_idx) else {
+    let Some(tab) = app
+        .workspaces
+        .get(ws_idx)
+        .and_then(|ws| ws.tabs.get(target.tab_index))
+    else {
         return;
     };
 
@@ -538,19 +560,15 @@ pub(super) fn render_panes(
             render_pane_scrollbar(app, frame, info, rt);
             // A program on a core this viewer lost: its last screen stays, so
             // say so over it rather than show it as if it were live.
-            if let Some(terminal) = ws
-                .tabs
-                .get(target.tab_index)
-                .and_then(|tab| tab.terminal_id(info.id))
+            if let Some(terminal) = tab
+                .terminal_id(info.id)
                 .and_then(|id| app.terminals.get(id))
                 .filter(|terminal| terminal.hc_disconnected())
             {
                 render_disconnected_banner(app, frame, info.inner_rect, terminal);
             }
-        } else if let Some(reason) = ws
-            .tabs
-            .get(target.tab_index)
-            .and_then(|tab| tab.terminal_id(info.id))
+        } else if let Some(reason) = tab
+            .terminal_id(info.id)
             .and_then(|id| app.terminals.get(id))
             .and_then(|terminal| terminal.restore_error.as_deref())
         {
@@ -561,7 +579,7 @@ pub(super) fn render_panes(
         }
     }
 
-    render_pane_borders(app, ws, pane_infos, split_borders, frame);
+    render_pane_borders(app, tab, pane_infos, split_borders, frame);
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {
@@ -605,12 +623,12 @@ struct LineCell {
 
 fn render_pane_borders(
     app: &AppState,
-    ws: &crate::workspace::Workspace,
+    tab: &crate::workspace::Tab,
     pane_infos: &[PaneInfo],
     split_borders: &[crate::layout::SplitBorder],
     frame: &mut Frame,
 ) {
-    if !app.pane_borders.draws_borders() || pane_infos.iter().all(|info| info.borders.is_empty()) {
+    if pane_infos.iter().all(|info| info.borders.is_empty()) {
         return;
     }
 
@@ -618,7 +636,9 @@ fn render_pane_borders(
     for info in pane_infos {
         add_pane_border_cells(&mut cells, info);
     }
-    add_split_border_cells(app.pane_gaps, split_borders, &mut cells);
+    if app.pane_borders.draws_borders() {
+        add_split_border_cells(app.pane_gaps, split_borders, &mut cells);
+    }
 
     let buf = frame.buffer_mut();
     let area = buf.area;
@@ -652,7 +672,7 @@ fn render_pane_borders(
         cell.set_style(Style::default().fg(color).add_modifier(modifier));
     }
 
-    render_pane_border_titles(app, ws, pane_infos, frame);
+    render_pane_border_titles(app, tab, pane_infos, frame);
 }
 
 fn add_split_border_cells(
@@ -779,24 +799,27 @@ fn line_touches_pane(x: u16, y: u16, info: &PaneInfo, pane_gaps: bool) -> bool {
 
 fn render_pane_border_titles(
     app: &AppState,
-    ws: &crate::workspace::Workspace,
+    tab: &crate::workspace::Tab,
     pane_infos: &[PaneInfo],
     frame: &mut Frame,
 ) {
+    let zoom_badge = if !tab.zoomed {
+        ""
+    } else if tab.full_zoom() {
+        " ZOOM "
+    } else {
+        match tab.zoom_axis {
+            ZoomAxis::Horizontal => " ↔ ZOOM ",
+            ZoomAxis::Vertical => " ↕ ZOOM ",
+        }
+    };
+    let badge_width = display_width(zoom_badge) as u16;
     let buf = frame.buffer_mut();
     let area = buf.area;
     for info in pane_infos {
         if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {
             continue;
         }
-        let Some(title) = ws
-            .pane_state(info.id)
-            .and_then(|pane| app.terminals.get(&pane.attached_terminal_id))
-            .and_then(|terminal| terminal.border_label(app.show_agent_labels_on_pane_borders))
-            .and_then(|label| pane_border_title(&label, info.rect.width, info.is_focused))
-        else {
-            continue;
-        };
         let y = info.rect.y;
         if y < area.y || y >= area.y.saturating_add(area.height) {
             continue;
@@ -820,13 +843,20 @@ fn render_pane_border_titles(
         if info.is_focused {
             style = style.add_modifier(Modifier::BOLD);
         }
-        buf.set_stringn(
-            start_x,
-            y,
-            title,
-            end_x.saturating_sub(start_x) as usize,
-            style,
-        );
+        let mut title_end = end_x;
+        if info.is_focused && badge_width > 0 && end_x - start_x >= badge_width {
+            title_end -= badge_width;
+            buf.set_stringn(title_end, y, zoom_badge, badge_width as usize, style);
+        }
+        let title_width = title_end - start_x;
+        if let Some(title) = tab
+            .terminal_id(info.id)
+            .and_then(|id| app.terminals.get(id))
+            .and_then(|terminal| terminal.border_label(app.show_agent_labels_on_pane_borders))
+            .and_then(|label| pane_border_title(&label, title_width + 2, info.is_focused))
+        {
+            buf.set_stringn(start_x, y, title, title_width as usize, style);
+        }
     }
 }
 
@@ -1001,7 +1031,13 @@ mod tests {
         split_borders: &[crate::layout::SplitBorder],
         frame: &mut Frame,
     ) {
-        render_pane_borders(app, ws, &app.view.pane_infos, split_borders, frame);
+        render_pane_borders(
+            app,
+            ws.active_tab().unwrap(),
+            &app.view.pane_infos,
+            split_borders,
+            frame,
+        );
     }
 
     #[test]
@@ -1166,6 +1202,62 @@ mod tests {
         assert_eq!(buffer[(4, 0)].symbol(), "模");
         assert_eq!(buffer[(5, 0)].symbol(), " ");
         assert_eq!(buffer[(6, 0)].symbol(), "块");
+    }
+
+    #[test]
+    fn zoom_badge_uses_the_focused_panes_right_title_edge_without_outer_borders() {
+        let mut app = AppState::test_new();
+        app.pane_outer_borders = false;
+        let mut workspace = Workspace::test_new("zoom");
+        let left = workspace.tabs[0].root_pane;
+        workspace.test_split(Direction::Vertical);
+        workspace.tabs[0].layout.focus_pane(left);
+        workspace.test_split(Direction::Horizontal);
+        workspace.tabs[0].layout.focus_pane(left);
+        app.workspaces = vec![workspace];
+        let area = Rect::new(0, 0, 48, 16);
+        let runtimes = TerminalRuntimeRegistry::new();
+        let target = Some(crate::ui::TabSurfaceTarget {
+            workspace_index: 0,
+            tab_index: 0,
+        });
+
+        for (zoomed, axis, marker) in [
+            (true, ZoomAxis::Horizontal, " ↔ ZOOM "),
+            (true, ZoomAxis::Vertical, " ↕ ZOOM "),
+            (false, ZoomAxis::Vertical, ""),
+        ] {
+            let tab = &mut app.workspaces[0].tabs[0];
+            tab.zoomed = zoomed;
+            tab.zoom_axis = axis;
+            let layout = crate::ui::compute_tab_surface_for(
+                &app,
+                &runtimes,
+                target,
+                area,
+                false,
+                Default::default(),
+            );
+            let focused = layout
+                .pane_infos
+                .iter()
+                .find(|info| info.id == left)
+                .unwrap();
+            assert_eq!(focused.borders.contains(Borders::TOP), zoomed);
+            assert_eq!(focused.inner_rect.y, focused.rect.y + u16::from(zoomed));
+            let end = focused.rect.right() - 1;
+            let start = end - display_width(marker) as u16;
+            let (buffer, _, _, _) = crate::server::render_stream::render_tab_surface_virtual(
+                &app, &runtimes, layout, area,
+            );
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert_eq!(text.matches("ZOOM").count(), usize::from(zoomed));
+            let badge: String = (start..end).map(|x| buffer[(x, 0)].symbol()).collect();
+            assert_eq!(badge, marker);
+            if zoomed {
+                assert_eq!(buffer[(start + 1, 0)].fg, app.palette.accent);
+            }
+        }
     }
 
     #[test]
@@ -1527,7 +1619,8 @@ mod tests {
 
         assert_eq!(info.rect, area);
         assert_eq!(info.scrollbar_rect, None);
-        assert_eq!(info.inner_rect, Rect::new(10, 3, 39, 8));
+        assert_eq!(info.borders, Borders::TOP);
+        assert_eq!(info.inner_rect, Rect::new(10, 4, 39, 7));
     }
 
     #[tokio::test]
