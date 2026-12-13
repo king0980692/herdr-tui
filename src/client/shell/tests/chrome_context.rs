@@ -378,6 +378,60 @@ fn context_menus_capture_stable_targets_and_route_actions() {
 }
 
 #[test]
+fn right_click_pane_menu_routes_zoom_and_new_tab_to_the_clicked_pane_workspace() {
+    use crate::api::schema::{Method, PaneZoomMode};
+
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let click = |button, column, row| {
+        RawInputEvent::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(button),
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+
+    for action in [
+        ClientContextMenuAction::Zoom,
+        ClientContextMenuAction::ZoomHorizontal,
+        ClientContextMenuAction::NewTab,
+    ] {
+        state.compose(106, 20).expect("pane surface");
+        let pane = state.hits.panes[0].rect;
+        state.handle_raw_events(vec![click(MouseButton::Right, pane.x + 1, pane.y)]);
+        state.compose(106, 20).expect("pane context menu");
+        let Some(ClientShellOverlay::ContextMenu(menu)) = state.overlay.as_ref() else {
+            panic!("expected pane context menu");
+        };
+        let index = menu
+            .items()
+            .iter()
+            .position(|item| item.action == action)
+            .unwrap();
+        let row = state.hits.context_menu_rows[index].0;
+        let outcome = state.handle_raw_events(vec![click(MouseButton::Left, row.x + 1, row.y)]);
+        let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+            panic!("expected one endpoint request for {action:?}");
+        };
+        match (action, &request.method) {
+            (ClientContextMenuAction::Zoom, Method::PaneZoom(params))
+            | (ClientContextMenuAction::ZoomHorizontal, Method::PaneZoomHorizontal(params)) => {
+                assert_eq!(params.pane_id.as_deref(), Some("pane_1"));
+                assert_eq!(params.mode, PaneZoomMode::Toggle);
+            }
+            (ClientContextMenuAction::NewTab, Method::TabCreate(params)) => {
+                assert_eq!(params.workspace_id.as_deref(), Some("ws_1"));
+                assert_eq!(params.cwd.as_deref(), Some("/repo"));
+                assert!(params.focus);
+            }
+            _ => panic!("unexpected request for {action:?}: {request:?}"),
+        }
+    }
+}
+
+#[test]
 fn pane_context_menu_pastes_the_clipboard_into_that_pane() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));

@@ -62,6 +62,7 @@ impl ClientContextMenuOverlay {
                 items
             }
             ClientContextMenuTarget::Tab { .. } => vec![
+                item("New tab", Action::NewTab),
                 item("New workspace", Action::NewWorkspace),
                 item("Rename", Action::Rename),
                 item("Close", Action::Close),
@@ -83,9 +84,11 @@ impl ClientContextMenuOverlay {
                     items.push(item("Swap with focused pane", Action::SwapWithFocusedPane));
                 }
                 items.extend([
+                    item("New tab", Action::NewTab),
                     item("Split right", Action::SplitRight),
                     item("Split down", Action::SplitDown),
-                    item("Zoom", Action::Zoom),
+                    item("Zoom vertically", Action::Zoom),
+                    item("Zoom horizontally", Action::ZoomHorizontal),
                     item(
                         if *right_click_passthrough {
                             "Use Herdr right-click menu"
@@ -321,6 +324,11 @@ impl ClientShellState {
     ) {
         use crate::api::schema::{Method, TabTarget};
 
+        if action == ClientContextMenuAction::NewTab {
+            self.create_tab_from_context(workspace_id, None, outcome);
+            return;
+        }
+
         self.push_endpoint_method(
             Method::TabFocus(TabTarget {
                 tab_id: tab_id.clone(),
@@ -398,6 +406,13 @@ impl ClientShellState {
         };
 
         match action {
+            ClientContextMenuAction::NewTab => {
+                let cwd = self.snapshot.as_deref().and_then(|snapshot| {
+                    let pane = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id)?;
+                    pane.foreground_cwd.clone().or_else(|| pane.cwd.clone())
+                });
+                self.create_tab_from_context(workspace_id, cwd, outcome);
+            }
             ClientContextMenuAction::RenamePane => {
                 let label = self.snapshot.as_deref().and_then(|snapshot| {
                     snapshot
@@ -457,13 +472,18 @@ impl ClientShellState {
                     outcome,
                 );
             }
-            ClientContextMenuAction::Zoom => self.push_endpoint_method(
-                Method::PaneZoom(PaneZoomParams {
+            ClientContextMenuAction::Zoom | ClientContextMenuAction::ZoomHorizontal => {
+                let params = PaneZoomParams {
                     pane_id: Some(pane_id),
                     mode: PaneZoomMode::Toggle,
-                }),
-                outcome,
-            ),
+                };
+                let method = if action == ClientContextMenuAction::ZoomHorizontal {
+                    Method::PaneZoomHorizontal(params)
+                } else {
+                    Method::PaneZoom(params)
+                };
+                self.push_endpoint_method(method, outcome);
+            }
             ClientContextMenuAction::ToggleRightClickPassthrough => self.push_endpoint_method(
                 Method::PaneInputSet(PaneInputSetParams {
                     pane_id,
@@ -484,6 +504,26 @@ impl ClientShellState {
             ),
             _ => {}
         }
+    }
+
+    fn create_tab_from_context(
+        &mut self,
+        workspace_id: String,
+        cwd: Option<String>,
+        outcome: &mut ClientShellInput,
+    ) {
+        use crate::api::schema::{Method, TabCreateParams};
+
+        self.push_endpoint_method(
+            Method::TabCreate(TabCreateParams {
+                workspace_id: Some(workspace_id),
+                cwd,
+                focus: true,
+                label: None,
+                env: Default::default(),
+            }),
+            outcome,
+        );
     }
 
     /// Pastes what the clipboard holds into the pane: text as a paste (the
