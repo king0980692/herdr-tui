@@ -274,6 +274,11 @@ mod tests {
         );
 
         assert_eq!(
+            actual.remove("pane.zoom_horizontal").as_deref(),
+            Some("41decdd632270adfd94505a1d9bbb73b5b3f142c355733ff0d8ec30428888dec")
+        );
+
+        assert_eq!(
             actual, expected,
             "an existing endpoint method changed shape; add load-bearing behavior as a new advertised method or explicitly gate new fields"
         );

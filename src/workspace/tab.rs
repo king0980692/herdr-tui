@@ -35,6 +35,7 @@ pub struct Tab {
     #[cfg(test)]
     pub runtimes: HashMap<PaneId, TerminalRuntime>,
     pub zoomed: bool,
+    pub(crate) zoom_axis: crate::layout::ZoomAxis,
     pub events: mpsc::Sender<AppEvent>,
     pub(crate) render_notify: Arc<Notify>,
     pub(crate) render_dirty: Arc<RenderSignal>,
@@ -64,7 +65,7 @@ impl Tab {
             }];
         }
         if self.zoomed {
-            self.layout.zoomed_panes(area)
+            self.layout.zoomed_panes(area, self.zoom_axis)
         } else {
             self.layout.panes(area)
         }
@@ -77,7 +78,7 @@ impl Tab {
         if self.full_zoom() {
             Vec::new()
         } else if self.zoomed {
-            self.layout.zoomed_splits(area)
+            self.layout.zoomed_splits(area, self.zoom_axis)
         } else {
             self.layout.splits(area)
         }
@@ -89,7 +90,7 @@ impl Tab {
                 || if self.full_zoom() {
                     self.layout.focused() == pane
                 } else {
-                    self.layout.zoomed_pane_visible(pane)
+                    self.layout.zoomed_pane_visible(pane, self.zoom_axis)
                 })
     }
 
@@ -97,7 +98,7 @@ impl Tab {
         if self.full_zoom() {
             vec![self.layout.focused()]
         } else if self.zoomed {
-            self.layout.zoomed_pane_ids()
+            self.layout.zoomed_pane_ids(self.zoom_axis)
         } else {
             self.layout.pane_ids()
         }
@@ -164,6 +165,7 @@ impl Tab {
                 #[cfg(test)]
                 runtimes: HashMap::new(),
                 zoomed: false,
+                zoom_axis: Default::default(),
                 events,
                 render_notify,
                 render_dirty,
@@ -225,6 +227,7 @@ impl Tab {
                 #[cfg(test)]
                 runtimes: HashMap::new(),
                 zoomed: false,
+                zoom_axis: Default::default(),
                 events,
                 render_notify,
                 render_dirty,
@@ -358,6 +361,7 @@ impl Tab {
             #[cfg(test)]
             runtimes: HashMap::new(),
             zoomed: false,
+            zoom_axis: Default::default(),
             events,
             render_notify,
             render_dirty,

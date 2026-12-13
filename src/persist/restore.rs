@@ -932,6 +932,7 @@ fn restore_tab(
                 #[cfg(test)]
                 runtimes: HashMap::new(),
                 zoomed: snap.zoomed,
+                zoom_axis: snap.zoom_axis,
                 events: runtime_context.events.clone(),
                 render_notify: runtime_context.render_notify.clone(),
                 render_dirty: runtime_context.render_dirty.clone(),
@@ -1694,6 +1695,7 @@ mod tests {
                         },
                     )]),
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(0),
                     root_pane: Some(0),
                 }],
@@ -1794,6 +1796,7 @@ mod tests {
                         ),
                     ]),
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(10),
                     root_pane: Some(10),
                 }],
@@ -1883,6 +1886,7 @@ mod tests {
                         layout: LayoutSnapshot::Pane(10),
                         panes: HashMap::from([pane_snap("10")]),
                         zoomed: false,
+                        zoom_axis: Default::default(),
                         focused: Some(10),
                         root_pane: Some(10),
                     },
@@ -1891,6 +1895,7 @@ mod tests {
                         layout: LayoutSnapshot::Pane(11),
                         panes: HashMap::from([pane_snap("11")]),
                         zoomed: false,
+                        zoom_axis: Default::default(),
                         focused: Some(11),
                         root_pane: Some(11),
                     },
@@ -1899,6 +1904,7 @@ mod tests {
                         layout: LayoutSnapshot::Pane(12),
                         panes: HashMap::from([pane_snap("12")]),
                         zoomed: false,
+                        zoom_axis: Default::default(),
                         focused: Some(12),
                         root_pane: Some(12),
                     },
@@ -1907,6 +1913,7 @@ mod tests {
                         layout: LayoutSnapshot::Pane(13),
                         panes: HashMap::from([(13, final_pane)]),
                         zoomed: false,
+                        zoom_axis: Default::default(),
                         focused: Some(13),
                         root_pane: Some(13),
                     },
@@ -1971,6 +1978,7 @@ mod tests {
                 },
                 panes: HashMap::new(),
                 zoomed: false,
+                zoom_axis: Default::default(),
                 focused: Some(10),
                 root_pane: Some(10),
             }],
@@ -2024,6 +2032,7 @@ mod tests {
                         },
                     )]),
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(0),
                     root_pane: Some(0),
                 }],
@@ -2100,6 +2109,7 @@ mod tests {
         let overlay = workspace.test_split(Direction::Horizontal);
         workspace.tabs[0].panes.get_mut(&overlay).unwrap().full_zoom = true;
         workspace.tabs[0].zoomed = true;
+        workspace.tabs[0].zoom_axis = crate::layout::ZoomAxis::Horizontal;
         let empty_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let snapshot =
             crate::persist::capture(&[workspace], &HashMap::new(), &empty_runtimes, Some(0), 0);
@@ -2121,6 +2131,7 @@ mod tests {
         let area = ratatui::layout::Rect::new(3, 7, 80, 24);
         let check = |tab: &crate::workspace::Tab| {
             assert!(tab.full_zoom());
+            assert_eq!(tab.zoom_axis, crate::layout::ZoomAxis::Horizontal);
             assert_eq!(tab.visible_pane_ids(), [tab.layout.focused()]);
             let panes = tab.visible_panes(area);
             assert_eq!(panes.len(), 1);
@@ -2438,6 +2449,7 @@ mod tests {
                     layout: LayoutSnapshot::Pane(0),
                     panes,
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(0),
                     root_pane: Some(0),
                 }],

@@ -1165,10 +1165,17 @@ impl ClientShellState {
                     pane_id: pane_id.clone(),
                 }))
             }
-            KeybindAction::Zoom => Some(Method::PaneZoom(PaneZoomParams {
-                pane_id: focused_pane,
-                mode: PaneZoomMode::Toggle,
-            })),
+            KeybindAction::Zoom | KeybindAction::ZoomHorizontal => {
+                let params = PaneZoomParams {
+                    pane_id: focused_pane,
+                    mode: PaneZoomMode::Toggle,
+                };
+                Some(if action == KeybindAction::ZoomHorizontal {
+                    Method::PaneZoomHorizontal(params)
+                } else {
+                    Method::PaneZoom(params)
+                })
+            }
             KeybindAction::ClearPane => Some(Method::PaneClear(PaneTarget {
                 pane_id: focused_pane?,
             })),

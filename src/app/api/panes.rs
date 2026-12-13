@@ -1415,6 +1415,15 @@ impl App {
     }
 
     pub(super) fn handle_pane_zoom(&mut self, id: String, params: PaneZoomParams) -> String {
+        self.handle_pane_zoom_on_axis(id, params, crate::layout::ZoomAxis::Vertical)
+    }
+
+    pub(super) fn handle_pane_zoom_on_axis(
+        &mut self,
+        id: String,
+        params: PaneZoomParams,
+        axis: crate::layout::ZoomAxis,
+    ) -> String {
         let Some((ws_idx, pane_id)) = self.resolve_optional_pane(params.pane_id.as_deref()) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
@@ -1432,7 +1441,7 @@ impl App {
             PaneZoomMode::On => PaneZoomCommand::On,
             PaneZoomMode::Off => PaneZoomCommand::Off,
         };
-        let Some(outcome) = self.state.apply_pane_zoom(ws_idx, pane_id, command) else {
+        let Some(outcome) = self.state.apply_pane_zoom(ws_idx, pane_id, command, axis) else {
             return pane_not_found(id, &pane_public_id);
         };
         if outcome.changed || outcome.focus_changed {
@@ -4105,6 +4114,56 @@ mod tests {
             EventData::LayoutUpdated { layout }
                 if layout.tab_id == app.public_tab_id(0, 0).unwrap() && !layout.zoomed
         ));
+    }
+
+    #[test]
+    fn api_pane_zoom_horizontal_switches_axis_and_toggles_off() {
+        use crate::layout::ZoomAxis;
+        use ratatui::layout::Direction;
+
+        let mut app = app_with_linked_worktree();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        let workspace = &mut app.state.workspaces[0];
+        let root = workspace.tabs[0].root_pane;
+        let bottom = workspace.test_split(Direction::Vertical);
+        workspace.tabs[0].layout.focus_pane(root);
+        let right = workspace.test_split(Direction::Horizontal);
+        workspace.tabs[0].layout.focus_pane(root);
+
+        for (method, axis, zoomed, visible) in [
+            ("pane.zoom", ZoomAxis::Vertical, true, vec![root, right]),
+            (
+                "pane.zoom_horizontal",
+                ZoomAxis::Horizontal,
+                true,
+                vec![root, bottom],
+            ),
+            (
+                "pane.zoom_horizontal",
+                ZoomAxis::Horizontal,
+                false,
+                vec![root, right, bottom],
+            ),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "zoom",
+                "method": method,
+                "params": {},
+            }))
+            .unwrap();
+            let response = app.handle_api_request(request);
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::PaneZoom { zoom } = success.result else {
+                panic!("expected pane zoom response");
+            };
+            assert!(zoom.zoom_changed);
+            assert!(!zoom.focus_changed);
+            assert_eq!(zoom.zoomed, zoomed);
+            let tab = &app.state.workspaces[0].tabs[0];
+            assert_eq!(tab.zoom_axis, axis);
+            assert_eq!(tab.visible_pane_ids(), visible);
+        }
     }
 
     #[test]

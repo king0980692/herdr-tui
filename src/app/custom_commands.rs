@@ -387,7 +387,10 @@ impl App {
         let previous_focus = ws
             .focused_pane_id()
             .ok_or_else(|| std::io::Error::other("no focused pane"))?;
-        let previous_zoomed = ws.active_tab().map(|tab| tab.zoomed).unwrap_or(false);
+        let previous_zoomed = ws
+            .active_tab()
+            .map(|tab| (tab.zoomed, tab.zoom_axis))
+            .unwrap_or_default();
         let cwd = ws.active_tab().and_then(|tab| {
             tab.cwd_for_pane(
                 previous_focus,
@@ -497,7 +500,10 @@ impl App {
                 .workspaces
                 .get_mut(ws_idx)
                 .ok_or_else(|| std::io::Error::other("active workspace disappeared"))?;
-            let previous_zoomed = ws.active_tab().map(|tab| tab.zoomed).unwrap_or(false);
+            let previous_zoomed = ws
+                .active_tab()
+                .map(|tab| (tab.zoomed, tab.zoom_axis))
+                .unwrap_or_default();
             let result = ws.split_pane_with_runtime(
                 previous_focus,
                 Direction::Horizontal,

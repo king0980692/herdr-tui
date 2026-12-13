@@ -463,7 +463,7 @@ impl App {
                     .and_then(|ws| ws.tabs.get(overlay.tab_idx));
                 let was_overlay_focused_in_tab =
                     tab_before_exit.is_some_and(|tab| tab.layout.focused() == *pane_id);
-                let tab_zoomed_before_exit = tab_before_exit.map(|tab| tab.zoomed);
+                let tab_zoomed_before_exit = tab_before_exit.map(|tab| (tab.zoomed, tab.zoom_axis));
                 (
                     overlay,
                     was_overlay_active,
@@ -686,7 +686,7 @@ impl App {
         overlay: OverlayPaneState,
         was_overlay_active: bool,
         was_overlay_focused_in_tab: bool,
-        tab_zoomed_before_exit: Option<bool>,
+        tab_zoomed_before_exit: Option<(bool, crate::layout::ZoomAxis)>,
     ) {
         for temp_file in &overlay.temp_files {
             let _ = std::fs::remove_file(temp_file);
@@ -701,7 +701,8 @@ impl App {
 
         if !was_overlay_focused_in_tab {
             if let Some(tab_zoomed_before_exit) = tab_zoomed_before_exit {
-                ws.tabs[overlay.tab_idx].zoomed = tab_zoomed_before_exit;
+                let tab = &mut ws.tabs[overlay.tab_idx];
+                (tab.zoomed, tab.zoom_axis) = tab_zoomed_before_exit;
             }
             return;
         }
@@ -713,7 +714,7 @@ impl App {
         if tab.panes.contains_key(&overlay.previous_focus) {
             tab.layout.focus_pane(overlay.previous_focus);
         }
-        tab.zoomed = overlay.previous_zoomed;
+        (tab.zoomed, tab.zoom_axis) = overlay.previous_zoomed;
 
         if was_overlay_active && self.state.active == Some(overlay.ws_idx) {
             self.state.mode = Mode::Terminal;
@@ -1475,6 +1476,13 @@ impl App {
             Method::PaneSwap(params) => return self.handle_pane_swap(request.id, params),
             Method::PaneMove(params) => return self.handle_pane_move(request.id, params),
             Method::PaneZoom(params) => return self.handle_pane_zoom(request.id, params),
+            Method::PaneZoomHorizontal(params) => {
+                return self.handle_pane_zoom_on_axis(
+                    request.id,
+                    params,
+                    crate::layout::ZoomAxis::Horizontal,
+                );
+            }
             Method::PaneLayout(params) => return self.handle_pane_layout(request.id, params),
             Method::PaneProcessInfo(params) => {
                 return self.handle_pane_process_info(request.id, params);
@@ -1781,7 +1789,7 @@ mod tests {
                 ws_idx: 0,
                 tab_idx: 0,
                 previous_focus,
-                previous_zoomed,
+                previous_zoomed: (previous_zoomed, Default::default()),
                 temp_files: Vec::new(),
             },
         );
@@ -2558,7 +2566,7 @@ mod tests {
                 ws_idx: 0,
                 tab_idx: 0,
                 previous_focus,
-                previous_zoomed: false,
+                previous_zoomed: Default::default(),
                 temp_files: Vec::new(),
             },
         );

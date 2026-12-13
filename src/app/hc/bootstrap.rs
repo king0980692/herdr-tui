@@ -141,6 +141,7 @@ impl WorkspaceDraft {
             layout,
             panes,
             zoomed: false,
+            zoom_axis: Default::default(),
             focused: Some(focused),
             root_pane: Some(focused),
         });

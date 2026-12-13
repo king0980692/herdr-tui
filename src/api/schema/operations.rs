@@ -190,6 +190,7 @@ mod tests {
             "pane.swap",
             "pane.move",
             "pane.zoom",
+            "pane.zoom_horizontal",
             "pane.focus_direction",
             "pane.resize",
             "pane.scroll",

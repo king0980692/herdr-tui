@@ -1423,17 +1423,33 @@ async fn zoom_hidden_synchronized_pane_does_not_block_surface() {
 
 #[tokio::test]
 async fn vertical_zoom_sidebar_remains_visible_to_clients_and_output_routing() {
+    assert_zoom_keeps_sibling_output_visible(crate::layout::ZoomAxis::Vertical);
+}
+
+#[tokio::test]
+async fn horizontal_zoom_row_remains_visible_to_clients_and_output_routing() {
+    assert_zoom_keeps_sibling_output_visible(crate::layout::ZoomAxis::Horizontal);
+}
+
+fn assert_zoom_keeps_sibling_output_visible(axis: crate::layout::ZoomAxis) {
+    use ratatui::layout::Direction;
+
+    let (kept_split, collapsed_split) = match axis {
+        crate::layout::ZoomAxis::Vertical => (Direction::Horizontal, Direction::Vertical),
+        crate::layout::ZoomAxis::Horizontal => (Direction::Vertical, Direction::Horizontal),
+    };
     let mut server = test_headless_server();
-    let mut workspace = crate::workspace::Workspace::test_new("zoom-sidebar");
+    let mut workspace = crate::workspace::Workspace::test_new("zoom-sibling");
     let hidden = workspace.tabs[0].root_pane;
-    let sidebar = workspace.test_split(ratatui::layout::Direction::Horizontal);
+    let sibling = workspace.test_split(kept_split);
     workspace.tabs[0].layout.focus_pane(hidden);
-    let focused = workspace.test_split(ratatui::layout::Direction::Vertical);
+    let focused = workspace.test_split(collapsed_split);
     workspace.tabs[0].zoomed = true;
+    workspace.tabs[0].zoom_axis = axis;
     for (pane, text) in [
         (hidden, b"HIDDEN".as_slice()),
         (focused, b"FOCUSED"),
-        (sidebar, b"SIDEBAR"),
+        (sibling, b"SIBLING"),
     ] {
         workspace.insert_test_runtime(
             pane,
@@ -1445,21 +1461,21 @@ async fn vertical_zoom_sidebar_remains_visible_to_clients_and_output_routing() {
     server.app.state.selected = 0;
     server.app.state.mode = crate::app::Mode::Terminal;
     let (_control, render) = connect_matching_test_shell(&mut server, 7);
-    assert!(server.shell_client_views_pane(7, 0, sidebar));
+    assert!(server.shell_client_views_pane(7, 0, sibling));
     assert!(server.shell_client_views_pane(7, 0, focused));
     assert!(!server.shell_client_views_pane(7, 0, hidden));
-    assert!(server.pty_sources_visible_to_any_render_target(&HashSet::from([sidebar])));
+    assert!(server.pty_sources_visible_to_any_render_target(&HashSet::from([sibling])));
     assert!(!server.pty_sources_visible_to_any_render_target(&HashSet::from([hidden])));
     write_shared_test_pane(&mut server, hidden, b"\x1b[?2026h\rPARTIAL");
     server.render_and_stream();
-    let surface = recv_pane_surface(&render, "zoom with sidebar");
+    let surface = recv_pane_surface(&render, "zoom with a visible sibling");
     let text = frame_text(&surface.frame);
     assert!(text.contains("FOCUSED"));
-    assert!(text.contains("SIDEBAR"));
+    assert!(text.contains("SIBLING"));
     assert!(!text.contains("PARTIAL"));
-    write_shared_test_pane(&mut server, sidebar, b"\rUPDATED");
+    write_shared_test_pane(&mut server, sibling, b"\rUPDATED");
     server.render_and_stream();
-    let surface = recv_pane_surface(&render, "sidebar output while zoomed");
+    let surface = recv_pane_surface(&render, "sibling output while zoomed");
     assert!(frame_text(&surface.frame).contains("UPDATED"));
     shutdown_test_runtimes(&mut server);
 }

@@ -63,6 +63,45 @@ fn plus_commands_survive_snapshots_and_reload_for_both_keybinding_sources() {
 }
 
 #[test]
+fn zoom_shortcuts_dispatch_by_case_and_endpoint_support() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.set_endpoint_methods(Some(vec![
+        "pane.zoom".into(),
+        "pane.zoom_horizontal".into(),
+    ]));
+
+    let press = |state: &mut ClientShellState, ch, modifiers| {
+        state.handle_raw_events(vec![
+            RawInputEvent::Key(TerminalKey::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            RawInputEvent::Key(TerminalKey::new(KeyCode::Char(ch), modifiers)),
+        ])
+    };
+    for (ch, modifiers, method) in [
+        ('z', KeyModifiers::empty(), "pane.zoom"),
+        ('Z', KeyModifiers::empty(), "pane.zoom_horizontal"),
+        ('z', KeyModifiers::SHIFT, "pane.zoom_horizontal"),
+    ] {
+        let outcome = press(&mut state, ch, modifiers);
+        let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+            panic!("expected endpoint zoom request: {:?}", outcome.actions);
+        };
+        assert_eq!(crate::api::api_method_name(&request.method), method);
+    }
+
+    state.set_endpoint_methods(Some(vec!["pane.zoom".into()]));
+    assert!(press(&mut state, 'Z', KeyModifiers::empty())
+        .actions
+        .is_empty());
+    assert!(state.visible_endpoint_notice.is_some());
+    assert!(matches!(
+        &press(&mut state, 'z', KeyModifiers::empty()).actions[..],
+        [ClientShellAction::Endpoint { .. }]
+    ));
+}
+
+#[test]
 fn shell_new_controls_use_the_same_client_action_routes_as_keybinds() {
     let mut config = Config::default();
     config.ui.prompt_new_workspace_name = false;

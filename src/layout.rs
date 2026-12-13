@@ -60,6 +60,26 @@ pub struct SplitBorder {
     pub path: Vec<bool>,
 }
 
+/// Which split direction a zoom collapses. `Vertical` expands the focused
+/// pane to its column's full height (top/bottom siblings hidden);
+/// `Horizontal` expands it to its row's full width (left/right siblings hidden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoomAxis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+impl ZoomAxis {
+    fn collapse_direction(self) -> Direction {
+        match self {
+            Self::Vertical => Direction::Vertical,
+            Self::Horizontal => Direction::Horizontal,
+        }
+    }
+}
+
 /// Cardinal direction for pane navigation.
 #[derive(Debug, Clone, Copy)]
 pub enum NavDirection {
@@ -130,36 +150,46 @@ impl TileLayout {
         result
     }
 
-    /// Collapse top/bottom splits on the focus path, retaining sibling columns.
-    pub fn zoomed_panes(&self, area: Rect) -> Vec<PaneInfo> {
+    /// Collapse splits along the focused pane's path in the requested direction.
+    pub fn zoomed_panes(&self, area: Rect, axis: ZoomAxis) -> Vec<PaneInfo> {
         let path = self.focus_path();
         let mut result = Vec::new();
-        collect_panes(&self.root, area, self.focus, Some(&path), &mut result);
+        collect_panes(
+            &self.root,
+            area,
+            self.focus,
+            Some((&path, axis.collapse_direction())),
+            &mut result,
+        );
         result
     }
 
-    pub fn zoomed_splits(&self, area: Rect) -> Vec<SplitBorder> {
+    pub fn zoomed_splits(&self, area: Rect, axis: ZoomAxis) -> Vec<SplitBorder> {
         let focus_path = self.focus_path();
         let mut result = Vec::new();
         collect_splits(
             &self.root,
             area,
             &mut Vec::new(),
-            Some(&focus_path),
+            Some((&focus_path, axis.collapse_direction())),
             &mut result,
         );
         result
     }
 
     /// Allocation-free visibility query for output routing and hidden-pane early exits.
-    pub fn zoomed_pane_visible(&self, pane: PaneId) -> bool {
-        zoom_visibility(&self.root, self.focus, pane).1
+    pub fn zoomed_pane_visible(&self, pane: PaneId, axis: ZoomAxis) -> bool {
+        zoom_visibility(&self.root, self.focus, pane, axis.collapse_direction()).1
     }
 
-    pub fn zoomed_pane_ids(&self) -> Vec<PaneId> {
+    pub fn zoomed_pane_ids(&self, axis: ZoomAxis) -> Vec<PaneId> {
         let path = self.focus_path();
         let mut ids = Vec::new();
-        collect_ids(&self.root, Some(&path), &mut ids);
+        collect_ids(
+            &self.root,
+            Some((&path, axis.collapse_direction())),
+            &mut ids,
+        );
         ids
     }
 
@@ -539,11 +569,13 @@ fn count_panes(node: &Node) -> usize {
     }
 }
 
+type ZoomPath<'a> = (&'a [bool], Direction);
+
 fn collect_panes(
     node: &Node,
     area: Rect,
     focus: PaneId,
-    zoom_path: Option<&[bool]>,
+    zoom_path: Option<ZoomPath<'_>>,
     result: &mut Vec<PaneInfo>,
 ) {
     match node {
@@ -564,12 +596,10 @@ fn collect_panes(
             first,
             second,
         } => {
-            if *direction == Direction::Vertical {
-                if let Some((&second_child, rest)) = zoom_path.and_then(|path| path.split_first()) {
-                    let child = if second_child { second } else { first };
-                    collect_panes(child, area, focus, Some(rest), result);
-                    return;
-                }
+            if let Some((second_child, rest)) = collapsed_zoom_child(zoom_path, *direction) {
+                let child = if second_child { second } else { first };
+                collect_panes(child, area, focus, Some(rest), result);
+                return;
             }
             let (a, b) = split_rect(area, *direction, *ratio);
             collect_panes(first, a, focus, child_zoom_path(zoom_path, false), result);
@@ -582,7 +612,7 @@ fn collect_splits(
     node: &Node,
     area: Rect,
     path: &mut Vec<bool>,
-    zoom_path: Option<&[bool]>,
+    zoom_path: Option<ZoomPath<'_>>,
     result: &mut Vec<SplitBorder>,
 ) {
     if let Node::Split {
@@ -592,14 +622,12 @@ fn collect_splits(
         second,
     } = node
     {
-        if *direction == Direction::Vertical {
-            if let Some((&second_child, rest)) = zoom_path.and_then(|path| path.split_first()) {
-                path.push(second_child);
-                let child = if second_child { second } else { first };
-                collect_splits(child, area, path, Some(rest), result);
-                path.pop();
-                return;
-            }
+        if let Some((second_child, rest)) = collapsed_zoom_child(zoom_path, *direction) {
+            path.push(second_child);
+            let child = if second_child { second } else { first };
+            collect_splits(child, area, path, Some(rest), result);
+            path.pop();
+            return;
         }
         let (a, b) = split_rect(area, *direction, *ratio);
         let pos = match direction {
@@ -622,8 +650,21 @@ fn collect_splits(
     }
 }
 
-fn child_zoom_path(path: Option<&[bool]>, second: bool) -> Option<&[bool]> {
-    let (&child, rest) = path?.split_first()?;
+fn zoom_child(path: Option<ZoomPath<'_>>) -> Option<(bool, ZoomPath<'_>)> {
+    let (slice, collapse) = path?;
+    let (&child, rest) = slice.split_first()?;
+    Some((child, (rest, collapse)))
+}
+
+fn collapsed_zoom_child(
+    path: Option<ZoomPath<'_>>,
+    direction: Direction,
+) -> Option<(bool, ZoomPath<'_>)> {
+    zoom_child(path.filter(|(_, collapse)| direction == *collapse))
+}
+
+fn child_zoom_path(path: Option<ZoomPath<'_>>, second: bool) -> Option<ZoomPath<'_>> {
+    let (child, rest) = zoom_child(path)?;
     (child == second).then_some(rest)
 }
 
@@ -648,7 +689,12 @@ fn find_pane_path(node: &Node, pane: PaneId, path: &mut Vec<bool>) -> bool {
 }
 
 // Returns (contains focus, target remains visible) without geometry or allocation.
-fn zoom_visibility(node: &Node, focus: PaneId, target: PaneId) -> (bool, bool) {
+fn zoom_visibility(
+    node: &Node,
+    focus: PaneId,
+    target: PaneId,
+    collapse: Direction,
+) -> (bool, bool) {
     match node {
         Node::Pane(id) => (*id == focus, *id == target),
         Node::Split {
@@ -657,11 +703,11 @@ fn zoom_visibility(node: &Node, focus: PaneId, target: PaneId) -> (bool, bool) {
             second,
             ..
         } => {
-            let (first_focus, first_visible) = zoom_visibility(first, focus, target);
-            let (second_focus, second_visible) = zoom_visibility(second, focus, target);
-            let visible = if *direction == Direction::Vertical && first_focus {
+            let (first_focus, first_visible) = zoom_visibility(first, focus, target, collapse);
+            let (second_focus, second_visible) = zoom_visibility(second, focus, target, collapse);
+            let visible = if *direction == collapse && first_focus {
                 first_visible
-            } else if *direction == Direction::Vertical && second_focus {
+            } else if *direction == collapse && second_focus {
                 second_visible
             } else {
                 first_visible || second_visible
@@ -671,7 +717,7 @@ fn zoom_visibility(node: &Node, focus: PaneId, target: PaneId) -> (bool, bool) {
     }
 }
 
-fn collect_ids(node: &Node, zoom_path: Option<&[bool]>, ids: &mut Vec<PaneId>) {
+fn collect_ids(node: &Node, zoom_path: Option<ZoomPath<'_>>, ids: &mut Vec<PaneId>) {
     match node {
         Node::Pane(id) => ids.push(*id),
         Node::Split {
@@ -680,12 +726,10 @@ fn collect_ids(node: &Node, zoom_path: Option<&[bool]>, ids: &mut Vec<PaneId>) {
             second,
             ..
         } => {
-            if *direction == Direction::Vertical {
-                if let Some((&second_child, rest)) = zoom_path.and_then(|path| path.split_first()) {
-                    let child = if second_child { second } else { first };
-                    collect_ids(child, Some(rest), ids);
-                    return;
-                }
+            if let Some((second_child, rest)) = collapsed_zoom_child(zoom_path, *direction) {
+                let child = if second_child { second } else { first };
+                collect_ids(child, Some(rest), ids);
+                return;
             }
             collect_ids(first, child_zoom_path(zoom_path, false), ids);
             collect_ids(second, child_zoom_path(zoom_path, true), ids);
@@ -913,7 +957,7 @@ mod tests {
             .collect::<Vec<_>>();
         for (focused, hidden) in [(top, bottom), (bottom, top)] {
             layout.focus_pane(focused);
-            let panes = layout.zoomed_panes(area);
+            let panes = layout.zoomed_panes(area, ZoomAxis::Vertical);
             assert_eq!(
                 panes.iter().map(|p| (p.id, p.rect)).collect::<Vec<_>>(),
                 [
@@ -922,15 +966,18 @@ mod tests {
                     (sidebar_bottom, Rect::new(93, 27, 30, 60)),
                 ]
             );
-            assert_eq!(layout.zoomed_pane_ids(), [focused, sidebar, sidebar_bottom]);
+            assert_eq!(
+                layout.zoomed_pane_ids(ZoomAxis::Vertical),
+                [focused, sidebar, sidebar_bottom]
+            );
             for pane in [top, bottom, sidebar, sidebar_bottom, PaneId::alloc()] {
                 assert_eq!(
-                    layout.zoomed_pane_visible(pane),
+                    layout.zoomed_pane_visible(pane, ZoomAxis::Vertical),
                     panes.iter().any(|p| p.id == pane)
                 );
             }
-            assert!(!layout.zoomed_pane_visible(hidden));
-            let splits = layout.zoomed_splits(area);
+            assert!(!layout.zoomed_pane_visible(hidden, ZoomAxis::Vertical));
+            let splits = layout.zoomed_splits(area, ZoomAxis::Vertical);
             assert_eq!(splits.len(), 2);
             assert_eq!(splits[0].path, Vec::<bool>::new());
             assert_eq!(splits[1].path, [true]);
@@ -945,8 +992,14 @@ mod tests {
             );
         }
         layout.focus_pane(sidebar);
-        assert_eq!(layout.zoomed_pane_ids(), [top, bottom, sidebar]);
-        assert_eq!(layout.zoomed_panes(area)[2].rect, Rect::new(93, 7, 30, 80));
+        assert_eq!(
+            layout.zoomed_pane_ids(ZoomAxis::Vertical),
+            [top, bottom, sidebar]
+        );
+        assert_eq!(
+            layout.zoomed_panes(area, ZoomAxis::Vertical)[2].rect,
+            Rect::new(93, 7, 30, 80)
+        );
     }
 
     #[test]
@@ -959,14 +1012,17 @@ mod tests {
             .unwrap();
         let nested = layout.split_pane(bottom, Direction::Vertical, 0.5).unwrap();
         layout.focus_pane(nested);
-        assert_eq!(layout.zoomed_pane_ids(), [nested, right]);
-        let splits = layout.zoomed_splits(area);
+        assert_eq!(layout.zoomed_pane_ids(ZoomAxis::Vertical), [nested, right]);
+        let splits = layout.zoomed_splits(area, ZoomAxis::Vertical);
         assert_eq!(splits.len(), 1);
         assert_eq!(splits[0].path, [true]);
         assert_eq!(splits[0].area, area);
         assert_eq!(splits[0].pos, 60);
         assert!(layout.set_ratio_at(&splits[0].path, 0.7));
-        assert_eq!(layout.zoomed_panes(area)[0].rect, Rect::new(0, 0, 70, 40));
+        assert_eq!(
+            layout.zoomed_panes(area, ZoomAxis::Vertical)[0].rect,
+            Rect::new(0, 0, 70, 40)
+        );
         assert_eq!(layout.splits(area).len(), 3);
     }
 
@@ -974,13 +1030,13 @@ mod tests {
     fn vertical_zoom_single_pane_and_horizontal_only_are_unchanged() {
         let area = Rect::new(1, 2, 80, 24);
         let (mut layout, root) = TileLayout::new();
-        assert_eq!(layout.zoomed_pane_ids(), [root]);
-        assert!(layout.zoomed_splits(area).is_empty());
+        assert_eq!(layout.zoomed_pane_ids(ZoomAxis::Vertical), [root]);
+        assert!(layout.zoomed_splits(area, ZoomAxis::Vertical).is_empty());
         let right = layout.split_pane(root, Direction::Horizontal, 0.7).unwrap();
-        assert_eq!(layout.zoomed_pane_ids(), [root, right]);
+        assert_eq!(layout.zoomed_pane_ids(ZoomAxis::Vertical), [root, right]);
         assert_eq!(
             layout
-                .zoomed_panes(area)
+                .zoomed_panes(area, ZoomAxis::Vertical)
                 .iter()
                 .map(|p| p.rect)
                 .collect::<Vec<_>>(),
@@ -990,6 +1046,64 @@ mod tests {
                 .map(|p| p.rect)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn horizontal_zoom_preserves_rows_and_unfocused_subtrees() {
+        let area = Rect::new(3, 7, 120, 80);
+        let (mut layout, left) = TileLayout::new();
+        let bottom = layout.split_pane(left, Direction::Vertical, 0.75).unwrap();
+        let right = layout.split_pane(left, Direction::Horizontal, 0.7).unwrap();
+        let bottom_right = layout
+            .split_pane(bottom, Direction::Horizontal, 0.5)
+            .unwrap();
+        let original = layout
+            .panes(area)
+            .iter()
+            .map(|p| (p.id, p.rect))
+            .collect::<Vec<_>>();
+        for (focused, hidden) in [(left, right), (right, left)] {
+            layout.focus_pane(focused);
+            let panes = layout.zoomed_panes(area, ZoomAxis::Horizontal);
+            assert_eq!(
+                panes.iter().map(|p| (p.id, p.rect)).collect::<Vec<_>>(),
+                [
+                    (focused, Rect::new(3, 7, 120, 60)),
+                    (bottom, Rect::new(3, 67, 60, 20)),
+                    (bottom_right, Rect::new(63, 67, 60, 20)),
+                ]
+            );
+            assert_eq!(
+                layout.zoomed_pane_ids(ZoomAxis::Horizontal),
+                [focused, bottom, bottom_right]
+            );
+            for pane in [left, right, bottom, bottom_right] {
+                assert_eq!(
+                    layout.zoomed_pane_visible(pane, ZoomAxis::Horizontal),
+                    panes.iter().any(|p| p.id == pane)
+                );
+            }
+            assert!(!layout.zoomed_pane_visible(hidden, ZoomAxis::Horizontal));
+            let splits = layout.zoomed_splits(area, ZoomAxis::Horizontal);
+            assert_eq!(splits.len(), 2);
+            assert_eq!(splits[0].path, Vec::<bool>::new());
+            assert_eq!(splits[1].path, [true]);
+            assert_eq!(splits[1].area, Rect::new(3, 67, 120, 20));
+            assert!(layout.set_ratio_at(&splits[1].path, 0.25));
+            assert_eq!(
+                layout.zoomed_panes(area, ZoomAxis::Horizontal)[1].rect,
+                Rect::new(3, 67, 30, 20)
+            );
+            assert!(layout.set_ratio_at(&splits[1].path, 0.5));
+            assert_eq!(
+                layout
+                    .panes(area)
+                    .iter()
+                    .map(|p| (p.id, p.rect))
+                    .collect::<Vec<_>>(),
+                original
+            );
+        }
     }
 
     #[test]

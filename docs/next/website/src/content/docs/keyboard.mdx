@@ -35,17 +35,19 @@ Panes:
 
 | Action | Key |
 | --- | --- |
-| Zoom the focused pane | `prefix+z` |
+| Zoom pane vertically | `prefix+z` |
+| Zoom pane horizontally | `prefix+Z` (`prefix+shift+z`) |
 | Close pane | `prefix+x` |
 | Swap panes | `prefix+shift+h/j/k/l` |
 | Resize mode | `prefix+r` |
 | Copy mode | `prefix+[` |
 
-Pane zoom expands the focused pane vertically by hiding top/bottom siblings on
-its layout path. Left/right columns, including sidebar panes, remain visible at
-their existing width. Toggle zoom again to restore the original layout. Temporary
-overlays and plugin panes explicitly opened with `placement = "zoomed"` still use
-full-tab zoom.
+Vertical zoom expands the focused pane's height by hiding top and bottom siblings
+on its layout path and keeping neighboring columns visible. Horizontal zoom expands
+its width by hiding left and right siblings on that path and keeping the other rows
+visible. Press the same shortcut again to restore the split layout, or press the
+other shortcut to switch zoom direction. Temporary overlays and plugin panes opened
+with `placement = "zoomed"` use full-tab zoom.
 
 Tabs:
 

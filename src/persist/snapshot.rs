@@ -94,6 +94,8 @@ pub struct TabSnapshot {
     pub panes: HashMap<u32, PaneSnapshot>,
     pub zoomed: bool,
     #[serde(default)]
+    pub(crate) zoom_axis: crate::layout::ZoomAxis,
+    #[serde(default)]
     pub focused: Option<u32>,
     #[serde(default)]
     pub root_pane: Option<u32>,
@@ -167,6 +169,7 @@ impl From<LegacyWorkspaceSnapshot> for WorkspaceSnapshot {
             layout: snap.layout,
             panes: snap.panes,
             zoomed: snap.zoomed,
+            zoom_axis: Default::default(),
             focused: snap.focused,
             root_pane: snap.root_pane,
         };
@@ -407,6 +410,7 @@ fn capture_tab(
         layout: capture_node(tab.layout.root()),
         panes,
         zoomed: tab.zoomed,
+        zoom_axis: tab.zoom_axis,
         focused: Some(tab.layout.focused().raw()),
         root_pane: Some(tab.root_pane.raw()),
     }
@@ -758,6 +762,7 @@ mod tests {
                     },
                     panes,
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(0),
                     root_pane: Some(0),
                 }],
@@ -1464,6 +1469,7 @@ mod tests {
                     },
                     panes,
                     zoomed: false,
+                    zoom_axis: Default::default(),
                     focused: Some(0),
                     root_pane: Some(0),
                 }],

@@ -66,7 +66,7 @@ pub(crate) struct OverlayPaneState {
     ws_idx: usize,
     tab_idx: usize,
     previous_focus: crate::layout::PaneId,
-    previous_zoomed: bool,
+    previous_zoomed: (bool, crate::layout::ZoomAxis),
     temp_files: Vec<std::path::PathBuf>,
 }
 

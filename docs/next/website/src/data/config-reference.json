@@ -803,7 +803,13 @@
           "key": "keys.zoom",
           "type": "keybinding",
           "default": "\"prefix+z\"",
-          "description": "Toggle zoom for the focused pane. The legacy key name `fullscreen` is accepted as an alias."
+          "description": "Toggle vertical zoom for the focused pane. The legacy key name `fullscreen` is accepted as an alias."
+        },
+        {
+          "key": "keys.zoom_horizontal",
+          "type": "keybinding",
+          "default": "\"prefix+Z\"",
+          "description": "Toggle horizontal zoom for the focused pane."
         },
         {
           "key": "keys.resize_mode",

@@ -818,6 +818,7 @@ impl AppState {
         ws_idx: usize,
         pane_id: PaneId,
         command: PaneZoomCommand,
+        axis: crate::layout::ZoomAxis,
     ) -> Option<PaneZoomOutcome> {
         let tab_idx = self
             .workspaces
@@ -837,14 +838,15 @@ impl AppState {
             });
         }
 
+        let already_on_axis = tab.zoomed && (tab.zoom_axis == axis || tab.full_zoom());
         let desired = match command {
-            PaneZoomCommand::Toggle => !tab.zoomed,
+            PaneZoomCommand::Toggle => !already_on_axis,
             PaneZoomCommand::On => true,
             PaneZoomCommand::Off => false,
         };
-        let reason = match (command, tab.zoomed) {
-            (PaneZoomCommand::On, true) => Some(PaneZoomNoopReason::AlreadyZoomed),
-            (PaneZoomCommand::Off, false) => Some(PaneZoomNoopReason::AlreadyUnzoomed),
+        let reason = match command {
+            PaneZoomCommand::On if already_on_axis => Some(PaneZoomNoopReason::AlreadyZoomed),
+            PaneZoomCommand::Off if !tab.zoomed => Some(PaneZoomNoopReason::AlreadyUnzoomed),
             _ => None,
         };
         if reason.is_some() {
@@ -857,6 +859,9 @@ impl AppState {
         }
 
         tab.zoomed = desired;
+        if desired {
+            tab.zoom_axis = axis;
+        }
         let zoomed = tab.zoomed;
         self.mark_session_dirty();
         Some(PaneZoomOutcome {
@@ -879,7 +884,12 @@ impl AppState {
         else {
             return;
         };
-        self.apply_pane_zoom(ws_idx, pane_id, PaneZoomCommand::Toggle);
+        self.apply_pane_zoom(
+            ws_idx,
+            pane_id,
+            PaneZoomCommand::Toggle,
+            crate::layout::ZoomAxis::Vertical,
+        );
     }
 
     pub(crate) fn workspace_close_indices(&self, ws_idx: usize) -> Vec<usize> {
