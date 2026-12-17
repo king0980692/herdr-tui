@@ -287,6 +287,7 @@ impl App {
             old.connected != snapshot.connected
                 || old.attached != snapshot.attached
                 || old.error != snapshot.error
+                || old.is_hibernated() != snapshot.is_hibernated()
                 || ["status", "reported", "title", "cwd", "state", "turn"]
                     .iter()
                     .any(|key| old.terminal.facts.get(*key) != snapshot.terminal.facts.get(*key))
@@ -374,7 +375,7 @@ impl App {
             .terminals
             .get(&terminal_id)
             .and_then(|t| t.hc_snapshot.as_ref())
-            .is_some_and(|s| !s.connected || !s.attached)
+            .is_some_and(|s| !s.connected || (!s.attached && !s.is_hibernated()))
         {
             self.queue_hc_recovery(terminal_id);
         }

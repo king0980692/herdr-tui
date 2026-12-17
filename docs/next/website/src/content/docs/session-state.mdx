@@ -23,6 +23,19 @@ A kept terminal restarts its program instead of leaving a shell when the program
 
 These guarantees concern Herdr's actions, not source-machine durability. Stopping hc ends its current programs; a saved record is not a live parked program.
 
+## Pi hibernation
+
+Set `pi_hibernate_after_minutes = 30` under `[experimental]` to release memory
+from kept Pi terminals after 30 minutes out of focus and idle. The default
+`0` disables automatic hibernation. The owning hc must advertise both
+`terminal.hibernate` and `terminal.wake`, and Pi must have sent an OSC 7577
+resume report. Use `hc keep <terminal>` to mark a terminal for recovery.
+Working and blocked agents remain running. Submit or save any draft input
+before leaving a pane that can hibernate.
+
+A sleeping pane stays in the layout. Focus it to resume the same Pi session.
+Turning off hibernation still allows existing sleeping panes to wake.
+
 ## Live persistence
 
 Detach with `ctrl+b q`. Reattach later:

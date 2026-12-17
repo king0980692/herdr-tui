@@ -112,6 +112,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         clients: HashMap::new(),
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
+        hibernation: Default::default(),
         interactive_render_budget: None,
         #[cfg(unix)]
         next_client_id: 1,

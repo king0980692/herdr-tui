@@ -1,0 +1,1553 @@
+diff --git a/crates/herdr-core/src/SKILL.md b/crates/herdr-core/src/SKILL.md
+index bce1a74..2816a93 100644
+--- a/crates/herdr-core/src/SKILL.md
++++ b/crates/herdr-core/src/SKILL.md
+@@ -311,6 +311,13 @@ paths start at your current folder. Prefer explicit paths for remote work.
+   that saves nothing starts blank. Streams end on loss; reattach after the
+   restarted event. Pending input/attach may be unavailable: retry after recovery.
+   A resume update or clear sent while the core was down for more than a minute is missed. The program's next report fixes it.
++- API clients can opt a kept idle or done terminal into `terminal.hibernate`
++  using the holder and program instances from `terminal.identity`. It needs an
++  authenticated OSC 7577 resume record, no pending input, and at most one
++  viewer. The terminal stays live at the same address with reason `hibernated`
++  across core restarts. `terminal.wake` starts only the saved program and
++  returns after a fresh OSC 7501 root status and authenticated resume report.
++  A failed wake retains the resume record for retry. Reattach after `restarted`.
+ - Once work is accepted: `hc kill <t>`, then `hc rm <t>`. Only clean up
+   terminals you started; `hc ls` includes your user's other live work.
+ - `hc update` also restarts an older running core when the installed binary
+diff --git a/crates/herdr-core/src/api.rs b/crates/herdr-core/src/api.rs
+index 9f0d48b..a35afbf 100644
+--- a/crates/herdr-core/src/api.rs
++++ b/crates/herdr-core/src/api.rs
+@@ -94,6 +94,12 @@ methods! { Ctx<'_>;
+     "terminal.identity" => terminal_identity_get, IdentityParams => IdentityResult,
+         "Read a terminal's canonical owner and address, paired live holder and program instances when verified, and observed OSC status.",
+         errors ["not_found", "machine_unknown", "unavailable", "needs_update", "denied"];
++    "terminal.hibernate" => terminal_hibernate, HibernateParams => Public,
++        "Stop the verified idle or done program of a kept terminal with an authenticated resume record and at most one viewer. Keep the address live with reason hibernated until manual wake.",
++        errors ["not_found", "machine_unknown", "unavailable", "needs_update", "denied"];
++    "terminal.wake" => terminal_wake, TerminalParams => Public,
++        "Resume a hibernated terminal in place. Requires a fresh root OSC 7501 status and authenticated OSC 7577 resume report from the resumed program. Failed wake retains the saved resume record.",
++        errors ["not_found", "machine_unknown", "unavailable", "needs_update", "denied", "config"];
+     "terminal.kill" => terminal_kill, TerminalParams => Public,
+         "End the program: hangup, then terminate, then kill. Returns the observed result.",
+         errors ["not_found", "machine_unknown", "unavailable"];
+@@ -346,6 +352,32 @@ async fn terminal_identity_get(core: Ctx<'_>, p: IdentityParams) -> Result<Ident
+     })
+ }
+ 
++async fn terminal_hibernate(core: Ctx<'_>, p: HibernateParams) -> Result<Public, RpcError> {
++    let id = resolve(core, &p.terminal)?;
++    let runtime = core.core.clone();
++    tokio::spawn(async move {
++        let terminal = runtime.hibernate(id, &p.holder_instance, &p.program_instance).await?;
++        runtime.saw(p.caller.as_deref(), id);
++        runtime.flush_saved().await?;
++        Ok(Public(terminal))
++    })
++    .await
++    .map_err(|_| RpcError::new("unavailable", "hibernation was interrupted", "check the terminal before retrying"))?
++}
++
++async fn terminal_wake(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
++    let id = resolve(core, &p.terminal)?;
++    let runtime = core.core.clone();
++    tokio::spawn(async move {
++        let terminal = runtime.wake(id).await?;
++        runtime.saw(p.caller.as_deref(), id);
++        runtime.flush_saved().await?;
++        Ok(Public(terminal))
++    })
++    .await
++    .map_err(|_| RpcError::new("unavailable", "wake was interrupted", "check the terminal before retrying"))?
++}
++
+ async fn terminal_kill(core: Ctx<'_>, p: TerminalParams) -> Result<Public, RpcError> {
+     let id = resolve(core, &p.terminal)?;
+     if core.lock().reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+@@ -383,6 +415,13 @@ async fn terminal_keep(core: Ctx<'_>, p: KeepParams) -> Result<Public, RpcError>
+         if !t.is_live() {
+             return Err(RpcError::invalid_params("only live terminals can be kept"));
+         }
++        if t.sleep_transition() && !p.keep {
++            return Err(RpcError::new(
++                "unavailable",
++                "terminal is hibernating, hibernated or waking",
++                "wake or kill it first",
++            ));
++        }
+         t.keep = p.keep;
+         let lost = (!p.keep && t.holder.is_none()).then(|| t.reason.clone().unwrap_or_else(|| "holder_lost".into()));
+         core.emit(&mut st, "keep", id, json!({"keep": p.keep}));
+diff --git a/crates/herdr-core/src/api/types.rs b/crates/herdr-core/src/api/types.rs
+index cc7e861..c64051c 100644
+--- a/crates/herdr-core/src/api/types.rs
++++ b/crates/herdr-core/src/api/types.rs
+@@ -316,6 +316,18 @@ pub struct TerminalParams {
+     pub caller: Option<String>,
+ }
+ 
++#[derive(Serialize, Deserialize, JsonSchema)]
++pub struct HibernateParams {
++    /// The terminal: `t7`, a name, or `machine/t7`.
++    pub terminal: String,
++    /// The holder instance returned by `terminal.identity`.
++    pub holder_instance: String,
++    /// The program instance returned by `terminal.identity`.
++    pub program_instance: String,
++    /// Who is calling; a parent looking at its child has seen its news.
++    pub caller: Option<String>,
++}
++
+ #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
+ pub struct IdentityParams {
+     /// The terminal: `t7`, a name, or `machine/t7`.
+diff --git a/crates/herdr-core/src/cli.rs b/crates/herdr-core/src/cli.rs
+index 5bbc17b..a5e125b 100644
+--- a/crates/herdr-core/src/cli.rs
++++ b/crates/herdr-core/src/cli.rs
+@@ -859,10 +859,12 @@ pub const COMMANDS: &[(&str, &str)] = &[
+     ("machine rename", "machine.rename"),
+     ("machine rm", "machine.rm"),
+ ];
+-/// Methods without a command: handshake, opaque document storage, and the
+-/// pieces of a put between cores.
++/// Methods without a command: handshake, hibernation, opaque document storage,
++/// and the pieces of a put between cores.
+ pub const API_ONLY: &[&str] = &[
+     "hello",
++    "terminal.hibernate",
++    "terminal.wake",
+     "doc.get",
+     "doc.set",
+     "terminal.put_begin",
+diff --git a/crates/herdr-core/src/holder.rs b/crates/herdr-core/src/holder.rs
+index 31664e8..5e79c4a 100644
+--- a/crates/herdr-core/src/holder.rs
++++ b/crates/herdr-core/src/holder.rs
+@@ -386,7 +386,8 @@ impl Holder {
+                     },
+                 );
+                 let (holder, waiter) = (self.clone(), self.clone());
+-                std::thread::spawn(move || holder.pump(id, reader));
++                let reader_instance = program_instance.clone();
++                std::thread::spawn(move || holder.pump(id, &reader_instance, reader));
+                 std::thread::spawn(move || waiter.reap(id, child));
+                 proto::json_frame(proto::SPAWNED, id, &proto::Spawned { pid, program_instance: Some(program_instance) })
+             }
+@@ -395,7 +396,7 @@ impl Holder {
+     }
+ 
+     /// Always reads, core or not, so programs never stall on a full PTY.
+-    fn pump(&self, id: u32, mut reader: impl Read) {
++    fn pump(&self, id: u32, instance: &str, mut reader: impl Read) {
+         let mut buf = vec![0u8; 64 * 1024];
+         loop {
+             let n = match reader.read(&mut buf) {
+@@ -405,7 +406,9 @@ impl Holder {
+                 Err(_) => break, // EIO: every slave side closed
+             };
+             let mut st = self.lock();
+-            let Some(t) = st.terms.get_mut(&id) else { break };
++            let Some(t) = st.terms.get_mut(&id).filter(|t| t.program_instance == instance && t.exit.is_none()) else {
++                break;
++            };
+             t.tail.extend(&buf[..n]);
+             let excess = t.tail.len().saturating_sub(TAIL_BYTES);
+             t.tail.drain(..excess);
+@@ -418,12 +421,12 @@ impl Holder {
+             st.terms.get_mut(&id).expect("just found").drains_since = None;
+             drop(st);
+             backlog.wait(BACKLOG_BYTES, Duration::MAX);
+-            if let Some(t) = self.lock().terms.get_mut(&id) {
++            if let Some(t) = self.lock().terms.get_mut(&id).filter(|t| t.program_instance == instance) {
+                 t.drains_since = Some(Instant::now());
+             }
+             self.changed.notify_all();
+         }
+-        if let Some(t) = self.lock().terms.get_mut(&id) {
++        if let Some(t) = self.lock().terms.get_mut(&id).filter(|t| t.program_instance == instance) {
+             t.reader_done = true;
+         }
+         self.changed.notify_all();
+diff --git a/crates/herdr-core/src/input.rs b/crates/herdr-core/src/input.rs
+index a6c06df..266df8c 100644
+--- a/crates/herdr-core/src/input.rs
++++ b/crates/herdr-core/src/input.rs
+@@ -38,6 +38,7 @@ struct ReplyStart {
+ #[derive(Default)]
+ pub struct Gate {
+     last_human: Option<Instant>,
++    last_delivery: Option<Instant>,
+     /// An agent's input is going in right now: viewer input waits.
+     busy: bool,
+     held: Vec<u8>,
+@@ -66,6 +67,15 @@ pub struct SavedGate {
+ }
+ 
+ impl Gate {
++    pub(crate) fn pending_for_hibernation(&self) -> bool {
++        self.busy
++            || !self.held.is_empty()
++            || self.draft > 0
++            || self.pasting
++            || !self.sequence.is_empty()
++            || [self.last_human, self.last_delivery].into_iter().flatten().any(|at| at.elapsed() < OUTPUT_SETTLE)
++    }
++
+     pub fn snapshot(&self) -> Option<SavedGate> {
+         if self.last_human.is_none() && self.held.is_empty() {
+             return None;
+@@ -461,6 +471,7 @@ impl Core {
+         }
+         let mut st = self.lock();
+         let gate = st.gates.entry(id).or_default();
++        gate.last_delivery = Some(Instant::now());
+         let held = gate.set_busy(false);
+         if let Some(link) = st.link(id) {
+             link.input(id, &held);
+@@ -486,9 +497,13 @@ impl Core {
+         only_if: Option<&str>,
+         first_task: bool,
+     ) -> Result<Sent, RpcError> {
+-        if let Some(t) = self.lock().reg.terminals.get(&id) {
+-            t.check_program()?;
+-        }
++        let _queued = {
++            let mut st = self.lock();
++            if let Some(t) = st.reg.terminals.get(&id) {
++                t.check_program()?;
++            }
++            st.queues.entry(id).or_default().clone()
++        };
+         self.settle(id).await?;
+         let (status, turn, reported) = self
+             .type_in(id, quiet(), true, |st, t| {
+diff --git a/crates/herdr-core/src/kept.rs b/crates/herdr-core/src/kept.rs
+index d4dd473..dec15c2 100644
+--- a/crates/herdr-core/src/kept.rs
++++ b/crates/herdr-core/src/kept.rs
+@@ -1,4 +1,5 @@
+ //! Lost kept terminals stay live without a holder until recovery starts.
++mod hibernate;
+ use crate::holder_proto as proto;
+ use crate::runtime::{Core, now_ms};
+ use crate::terminals::{KEEP_RETRY_MS, Terminal};
+@@ -32,6 +33,12 @@ const RESUMING: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; starting
+ 
+ impl Core {
+     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
++        if st.reg.terminals[&id].reason.as_deref() == Some("waking") {
++            self.record_finish(st, id, proto::Exit { code: None, signal: None }, "holder_lost");
++            self.save(st);
++            self.changed.notify_waiters();
++            return;
++        }
+         st.set_program_instance(id, None);
+         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
+         if let Some(resume) = t.resume.take() {
+@@ -50,7 +57,8 @@ impl Core {
+     }
+ 
+     pub(crate) async fn recover_kept(self: Arc<Self>, startup: bool) {
+-        let pending = self.lock().reg.terminals.values().any(|t| t.is_live() && t.keep && t.holder.is_none());
++        self.settle_hibernations();
++        let pending = self.lock().reg.terminals.values().any(recovery_pending);
+         if !pending || crate::platform::host_shutdown_in_progress() {
+             return;
+         }
+@@ -83,7 +91,7 @@ impl Core {
+             .reg
+             .terminals
+             .values()
+-            .filter(|t| t.is_live() && t.keep && t.holder.is_none() && (startup || t.restart_after_ms <= now_ms()))
++            .filter(|t| recovery_pending(t) && (startup || t.restart_after_ms <= now_ms()))
+             .map(|t| t.id())
+             .collect();
+         for id in ids {
+@@ -92,21 +100,13 @@ impl Core {
+             let t = st.reg.terminals.get_mut(&id).expect("pending");
+             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
+             t.identity = crate::api::terminal_identity(&env);
+-            let cwd = t
+-                .last_cwd
+-                .as_ref()
+-                .filter(|p| std::path::Path::new(p).is_dir())
+-                .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
+-                .cloned()
+-                .unwrap_or_else(|| {
+-                    env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
+-                });
++            let cwd = recovery_cwd(t, &env);
+             let mut resume = crate::resume::Resume::new(&self.paths.state);
+             let attempt = t
+                 .resume
+                 .take()
+                 .filter(|_| resume.is_some())
+-                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
++                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd, false));
+             let (launch, argv, cwd) = match attempt {
+                 Some((file, argv, cwd)) => (Some(file), argv, cwd),
+                 None => (None, shell.clone(), cwd),
+@@ -163,6 +163,19 @@ impl Core {
+     }
+ }
+ 
++fn recovery_pending(t: &Terminal) -> bool {
++    t.is_live() && t.keep && t.holder.is_none() && !t.sleep_transition()
++}
++
++fn recovery_cwd(t: &Terminal, env: &std::collections::BTreeMap<String, String>) -> String {
++    t.last_cwd
++        .as_ref()
++        .filter(|p| std::path::Path::new(p).is_dir())
++        .or_else(|| std::path::Path::new(&t.cwd).is_dir().then_some(&t.cwd))
++        .cloned()
++        .unwrap_or_else(|| env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into()))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use crate::terminals::{NewTerminal, Registry};
+diff --git a/crates/herdr-core/src/kept/hibernate.rs b/crates/herdr-core/src/kept/hibernate.rs
+new file mode 100644
+index 0000000..2d87dae
+--- /dev/null
++++ b/crates/herdr-core/src/kept/hibernate.rs
+@@ -0,0 +1,249 @@
++//! Manual suspension of a kept program and strictly resume-only replacement.
++use crate::api;
++use crate::holder_proto as proto;
++use crate::platform::{self, signal};
++use crate::resume::Resume;
++use crate::rpc::RpcError;
++use crate::runtime::{Core, State};
++use crate::terminals::Terminal;
++use std::sync::atomic::Ordering;
++use std::time::Duration;
++
++fn unavailable(message: &str) -> RpcError {
++    RpcError::new("unavailable", message, "check terminal.get and terminal.identity before retrying")
++}
++
++fn idle(t: &Terminal) -> bool {
++    t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
++        && !t.records.values().any(|s| matches!(s.state.as_str(), "working" | "blocked"))
++}
++
++impl Core {
++    pub(crate) async fn hibernate(&self, id: u32, holder: &str, program: &str) -> Result<Terminal, RpcError> {
++        let _op = self
++            .lock()
++            .sleep_ops
++            .entry(id)
++            .or_default()
++            .clone()
++            .try_lock_owned()
++            .map_err(|_| unavailable("another hibernate or wake is in progress"))?;
++        {
++            let mut st = self.lock();
++            api::not_stopping(&st)?;
++            if self.restart.load(Ordering::SeqCst) || platform::host_shutdown_in_progress() {
++                return Err(unavailable("the core is stopping or restarting"));
++            }
++            let t = st.reg.terminals.get(&id).ok_or_else(|| unavailable("terminal disappeared"))?;
++            let execution = st.execution(&self.info.id, t);
++            if !execution.is_some_and(|e| e.holder_instance == holder && e.program_instance == program) {
++                return Err(unavailable("the expected program and holder are no longer current"));
++            }
++            if !t.keep || !t.resume.as_ref().is_some_and(Resume::hibernation_ready) {
++                return Err(unavailable("hibernation requires a kept terminal with a live authenticated resume owner"));
++            }
++            if st.viewers.get(&id).is_some_and(|viewers| viewers.len() > 1) {
++                return Err(unavailable("more than one viewer is attached"));
++            }
++            if !idle(t)
++                || t.first_task_turn.is_some()
++                || st.killing.contains(&id)
++                || st.stitching.contains(&id)
++                || st.note_tasks.contains(&id)
++                || st.queues.get(&id).is_some_and(|q| std::sync::Arc::strong_count(q) > 1)
++                || st.gates.get(&id).is_some_and(crate::input::Gate::pending_for_hibernation)
++            {
++                return Err(unavailable("the program is not idle or has pending input or work"));
++            }
++            st.reg.terminals.get_mut(&id).expect("checked terminal").reason = Some("hibernating".into());
++            self.save(&st);
++        }
++        if let Err(error) = self.flush_saved().await {
++            let mut st = self.lock();
++            if let Some(t) =
++                st.reg.terminals.get_mut(&id).filter(|t| t.reason.as_deref() == Some("hibernating") && t.pid.is_some())
++            {
++                t.reason = None;
++                self.save(&st);
++            }
++            return Err(error);
++        }
++        let stop_pending = |st: &State| {
++            st.reg.terminals.get(&id).is_some_and(|t| t.reason.as_deref() == Some("hibernating") && t.holder.is_some())
++        };
++        for (signal, ms) in [(signal::TERM, 1500), (signal::KILL, 2000)] {
++            {
++                let mut st = self.lock();
++                if stop_pending(&st) && !st.killing.contains(&id) {
++                    if signal == signal::TERM && !idle(&st.reg.terminals[&id]) {
++                        st.reg.terminals.get_mut(&id).expect("checked terminal").reason = None;
++                        self.save(&st);
++                        self.changed.notify_waiters();
++                    } else {
++                        self.signal(&st, id, signal);
++                    }
++                }
++            }
++            if self.wait_for(Duration::from_millis(ms), |st| !stop_pending(st)).await {
++                break;
++            }
++        }
++        self.wait_for(Duration::from_secs(4), |st| {
++            st.reg.terminals.get(&id).is_none_or(|t| t.reason.as_deref() != Some("hibernating"))
++        })
++        .await;
++        let result = self.lock().reg.terminals.get(&id).filter(|t| t.reason.as_deref() == Some("hibernated")).cloned();
++        if result.is_none() {
++            self.flush_saved().await?;
++        }
++        result.ok_or_else(|| unavailable("could not confirm the program stopped for hibernation"))
++    }
++
++    pub(crate) fn settle_hibernations(&self) {
++        let mut st = self.lock();
++        let stopped = st
++            .reg
++            .terminals
++            .values_mut()
++            .filter_map(|t| {
++                if t.reason.as_deref() == Some("hibernating")
++                    && t.holder.is_none()
++                    && t.resume.as_ref().is_some_and(Resume::hibernation_stopped)
++                {
++                    t.reason = Some("hibernated".into());
++                    Some(t.id())
++                } else {
++                    None
++                }
++            })
++            .collect::<Vec<_>>();
++        if stopped.is_empty() {
++            return;
++        }
++        for id in stopped {
++            let t = &st.reg.terminals[&id];
++            let end = serde_json::json!({"reason": "hibernated", "exit_code": t.exit_code, "signal": t.signal, "finished_ms": null});
++            self.emit(&mut st, "lost", id, end);
++        }
++        self.save(&st);
++        self.changed.notify_waiters();
++    }
++
++    pub(crate) async fn wake(self: &std::sync::Arc<Self>, id: u32) -> Result<Terminal, RpcError> {
++        let _op = self
++            .lock()
++            .sleep_ops
++            .entry(id)
++            .or_default()
++            .clone()
++            .try_lock_owned()
++            .map_err(|_| unavailable("another hibernate or wake is in progress"))?;
++        let check = |st: &State| {
++            api::not_stopping(st)?;
++            if self.restart.load(Ordering::SeqCst)
++                || platform::host_shutdown_in_progress()
++                || self.sweeps.load(Ordering::SeqCst) != 0
++                || st.killing.contains(&id)
++                || !st
++                    .reg
++                    .terminals
++                    .get(&id)
++                    .is_some_and(|t| t.reason.as_deref() == Some("hibernated") && t.holder.is_none())
++            {
++                return Err(unavailable("terminal is not available for wake"));
++            }
++            Ok(())
++        };
++        check(&self.lock())?;
++        let shell = crate::config::load(&self.paths.config)?.shell()?;
++        self.ensure_holder().await.map_err(|_| unavailable("cannot start a holder for wake"))?;
++        let base_env = platform::program_env().await;
++        let spawn = {
++            let mut st = self.lock();
++            check(&st)?;
++            let holder = st.current().ok_or_else(|| unavailable("no current holder for wake"))?.instance.clone();
++            let t = st.reg.terminals.get_mut(&id).expect("checked terminal");
++            let env = api::child_env(base_env, t.restart_env.clone());
++            let fallback = crate::kept::recovery_cwd(t, &env);
++            let mut resume = Resume::new(&self.paths.state).ok_or_else(|| unavailable("resume is unavailable"))?;
++            let (launch, argv, cwd) = t
++                .resume
++                .as_ref()
++                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &fallback, true))
++                .ok_or_else(|| unavailable("cannot prepare the saved resume command"))?;
++            let (env, scope) = api::terminal_env(self, id, &cwd, env, Some(&resume));
++            resume.rearmed = true;
++            resume.launch = Some(launch);
++            t.wake_resume = t.resume.replace(resume);
++            t.reason = Some("waking".into());
++            t.holder = Some(holder);
++            t.scope = Some(scope);
++            let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
++            let mut screen = ghostty_vt::Terminal::new(t.cols, t.rows, self.history_bytes());
++            if let Some(old) = self.saved_screen(id) {
++                screen.write(&old.replay());
++                screen.write(b"\x1b[0m\r\n\x1b[2m-- waking the saved program --\x1b[0m\r\n");
++                screen.take_status_reports();
++            }
++            screen.set_xtversion(&t.identity);
++            st.screens.insert(id, screen);
++            self.save(&st);
++            spawn
++        };
++        let saved = self.flush_saved().await;
++        {
++            let mut st = self.lock();
++            if st.reg.terminals.get(&id).is_none_or(|t| t.reason.as_deref() != Some("waking"))
++                || st.killing.contains(&id)
++            {
++                return Err(unavailable("wake was interrupted before the program started"));
++            }
++            if saved.is_err() || st.stopping || self.restart.load(Ordering::SeqCst) || st.link(id).is_none() {
++                self.spawn_failed(&mut st, id);
++                saved?;
++                return Err(unavailable("wake was interrupted before the program started"));
++            }
++            st.confirm_wake.insert(id, spawn.cwd.clone());
++            if let Some(link) = st.link(id) {
++                link.send(&proto::json_frame(proto::SPAWN, id, &spawn));
++            }
++        }
++        let waking = |st: &State| st.reg.terminals.get(&id).is_some_and(|t| t.reason.as_deref() == Some("waking"));
++        self.wait_for(Duration::from_secs(10), |st| !waking(st)).await;
++        {
++            let mut st = self.lock();
++            if let Some(t) = st.reg.terminals.get(&id).filter(|t| t.is_live() && t.reason.is_none()) {
++                return Ok(t.clone());
++            }
++            if waking(&st) {
++                st.confirm_wake.remove(&id);
++                self.signal(&st, id, signal::KILL);
++            }
++        }
++        self.wait_for(Duration::from_secs(2), |st| !waking(st)).await;
++        self.flush_saved().await?;
++        Err(unavailable("the saved program did not report a successful wake"))
++    }
++
++    pub(crate) fn confirm_wake(&self, st: &mut State, id: u32) {
++        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| {
++            t.reason.as_deref() == Some("waking")
++                && t.pid.is_some()
++                && t.status.is_some()
++                && t.resume.as_ref().is_some_and(Resume::hibernation_ready)
++                && !st.killing.contains(&id)
++        }) else {
++            return;
++        };
++        let Some(cwd) = st.confirm_wake.remove(&id) else { return };
++        t.reason = None;
++        t.cwd = cwd;
++        t.exit_code = None;
++        t.signal = None;
++        t.wake_resume = None;
++        let public = serde_json::to_value(crate::terminals::Public(t.clone())).unwrap_or_default();
++        self.emit(st, "restarted", id, public);
++        self.save(st);
++        self.changed.notify_waiters();
++    }
++}
+diff --git a/crates/herdr-core/src/platform/unix_resume.rs b/crates/herdr-core/src/platform/unix_resume.rs
+index a72071c..f337c6f 100644
+--- a/crates/herdr-core/src/platform/unix_resume.rs
++++ b/crates/herdr-core/src/platform/unix_resume.rs
+@@ -96,16 +96,27 @@ pub(crate) fn resume_process(pid: u32) -> ProcessState {
+     })
+ }
+ 
+-pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first: bool) -> Option<Vec<String>> {
++pub(crate) fn resume_shell(
++    shell: &[String],
++    helper: &Path,
++    file: &Path,
++    first: bool,
++    strict: bool,
++) -> Option<Vec<String>> {
++    let exit = first || strict;
++    let first_flag = if strict { "" } else { " --first" };
+     let exe = shell.first()?;
+     let name = Path::new(exe).file_name()?.to_str()?;
+     let helper = helper.to_str()?.to_owned();
+     let file = file.to_str()?.to_owned();
+     if !matches!(name, "bash" | "zsh" | "sh" | "dash" | "fish") {
+-        let script =
+-            if first { "exec \"$1\" __resume \"$2\" --first" } else { "\"$1\" __resume \"$2\"; shift 2; exec \"$@\"" };
+-        let mut words = vec!["/bin/sh".into(), "-c".into(), script.into(), "sh".into(), helper, file];
+-        if !first {
++        let script = if exit {
++            format!("exec \"$1\" __resume \"$2\"{first_flag}")
++        } else {
++            "\"$1\" __resume \"$2\"; shift 2; exec \"$@\"".into()
++        };
++        let mut words = vec!["/bin/sh".into(), "-c".into(), script, "sh".into(), helper, file];
++        if !exit {
+             words.extend_from_slice(shell);
+         }
+         return Some(words);
+@@ -117,15 +128,15 @@ pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first:
+         cfg!(target_os = "macos") || shell[1..].iter().any(|s| matches!(s.as_str(), "-l" | "-li" | "-il" | "--login"));
+     let (startup, interactive) = if login { ("-lic", "-li") } else { ("-ic", "-i") };
+     Some(if name == "fish" {
+-        let script = if first {
+-            "exec \"$argv[1]\" __resume \"$argv[2]\" --first".into()
++        let script = if exit {
++            format!("exec \"$argv[1]\" __resume \"$argv[2]\"{first_flag}")
+         } else {
+             format!("\"$argv[1]\" __resume \"$argv[2]\"; exec \"$argv[3]\" {interactive}")
+         };
+         vec![exe.clone(), startup.into(), script, helper, file, exe.clone()]
+     } else {
+-        let script = if first {
+-            "exec \"$1\" __resume \"$2\" --first".into()
++        let script = if exit {
++            format!("exec \"$1\" __resume \"$2\"{first_flag}")
+         } else {
+             format!("\"$1\" __resume \"$2\"; exec \"$0\" {interactive}")
+         };
+diff --git a/crates/herdr-core/src/platform/windows_resume.rs b/crates/herdr-core/src/platform/windows_resume.rs
+index 64ce909..6e1f11c 100644
+--- a/crates/herdr-core/src/platform/windows_resume.rs
++++ b/crates/herdr-core/src/platform/windows_resume.rs
+@@ -149,7 +149,13 @@ fn quoted(path: &Path) -> Option<String> {
+     Some(value)
+ }
+ 
+-pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first: bool) -> Option<Vec<String>> {
++pub(crate) fn resume_shell(
++    shell: &[String],
++    helper: &Path,
++    file: &Path,
++    first: bool,
++    strict: bool,
++) -> Option<Vec<String>> {
+     let exe = shell.first()?;
+     let name = Path::new(exe).file_stem()?.to_str()?;
+     if !name.eq_ignore_ascii_case("pwsh") && !name.eq_ignore_ascii_case("powershell") {
+@@ -163,8 +169,14 @@ pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first:
+         }
+         argv.extend(opts.iter().filter(|s| !s.eq_ignore_ascii_case("-NoExit")).cloned());
+     }
+-    let end = if first { " --first; exit $LASTEXITCODE" } else { "" };
+-    if !first {
++    let end = if strict {
++        "; exit $LASTEXITCODE"
++    } else if first {
++        " --first; exit $LASTEXITCODE"
++    } else {
++        ""
++    };
++    if !first && !strict {
+         argv.push("-NoExit".into());
+     }
+     argv.push("-Command".into());
+@@ -214,7 +226,7 @@ mod tests {
+     fn powershell_resume_quotes_both_paths_as_literals() {
+         let helper = Path::new(r"C:\O'Name\hc.exe");
+         let file = Path::new(r"C:\‘folder’\$x.json");
+-        let argv = resume_shell(&["pwsh.exe".into()], helper, file, false).unwrap();
++        let argv = resume_shell(&["pwsh.exe".into()], helper, file, false, false).unwrap();
+         assert_eq!(&argv[..3], ["pwsh.exe", "-NoExit", "-Command"]);
+         assert_eq!(
+             argv[3].strip_prefix(PROMPT_HOOK),
+diff --git a/crates/herdr-core/src/remote.rs b/crates/herdr-core/src/remote.rs
+index af460a7..e0d602d 100644
+--- a/crates/herdr-core/src/remote.rs
++++ b/crates/herdr-core/src/remote.rs
+@@ -834,6 +834,8 @@ const ON_A_TERMINAL: &[&str] = &[
+     "terminal.attach",
+     "terminal.get",
+     "terminal.identity",
++    "terminal.hibernate",
++    "terminal.wake",
+     "terminal.kill",
+     "terminal.rm",
+     "terminal.label",
+diff --git a/crates/herdr-core/src/resume.rs b/crates/herdr-core/src/resume.rs
+index d8680da..f35282a 100644
+--- a/crates/herdr-core/src/resume.rs
++++ b/crates/herdr-core/src/resume.rs
+@@ -24,6 +24,7 @@ pub(crate) fn prepare_state(state: &std::path::Path, registry: &mut crate::termi
+         let _ = writeln!(io::stderr(), "core: OSC 7577 resume disabled: {error}");
+         for terminal in registry.terminals.values_mut() {
+             terminal.resume = None;
++            terminal.wake_resume = None;
+         }
+     } else {
+         launch::remove_abandoned(state, |name| {
+@@ -182,12 +183,26 @@ impl Resume {
+             .map(|(_, record)| record)
+     }
+ 
++    pub(crate) fn hibernation_ready(&self) -> bool {
++        self.choice().is_some_and(|r| self.owner(r.owner.pid).is_some_and(|(owner, _, _)| owner == r.owner))
++    }
++
++    pub(crate) fn hibernation_stopped(&self) -> bool {
++        let gone = |owner: Identity| match platform::resume_process(owner.pid) {
++            ProcessState::Alive(p) => p.identity != owner,
++            ProcessState::Gone => true,
++            ProcessState::Unknown => false,
++        };
++        self.root.is_none_or(gone) && self.owners().all(gone)
++    }
++
+     pub(crate) fn prepare(
+         &self,
+         state: &std::path::Path,
+         id: u32,
+         shell: &[String],
+         cwd: &str,
++        strict: bool,
+     ) -> Option<(String, Vec<String>, String)> {
+         if platform::resume_user().as_ref() != Some(&self.user) {
+             return None;
+@@ -196,7 +211,7 @@ impl Resume {
+         if matches!(platform::resume_process(record.owner.pid), ProcessState::Alive(p) if p.identity == record.owner) {
+             return None;
+         }
+-        launch::prepare(state, id, shell, cwd, record).ok()
++        launch::prepare(state, id, shell, cwd, record, strict).ok()
+     }
+ 
+     fn owners(&self) -> impl Iterator<Item = Identity> + '_ {
+@@ -218,7 +233,12 @@ impl Resume {
+ 
+ impl Core {
+     pub(crate) fn resume_output(&self, st: &mut State, id: u32, bytes: &[u8], now: u64) {
+-        let Some(t) = st.reg.terminals.get_mut(&id).filter(|t| t.is_live() && !st.killing.contains(&id)) else {
++        let Some(t) = st
++            .reg
++            .terminals
++            .get_mut(&id)
++            .filter(|t| t.is_live() && !st.killing.contains(&id) && t.reason.as_deref() != Some("hibernating"))
++        else {
+             return;
+         };
+         let Some(resume) = &mut t.resume else { return };
+@@ -228,6 +248,7 @@ impl Core {
+             if let Some(report) = protocol::authenticate(&bytes, resume.token(), seconds) {
+                 if platform::secure_state_dir(&self.paths.state).is_err() {
+                     let launch = t.resume.take().and_then(|resume| resume.launch);
++                    t.wake_resume = None;
+                     remove_launch(&self.paths.state, launch.as_deref());
+                     self.save(st);
+                     return;
+@@ -244,6 +265,7 @@ impl Core {
+         let healthy = |st: &State| {
+             !st.stopping
+                 && !st.killing.contains(&id)
++                && st.reg.terminals.get(&id).is_some_and(|t| !t.sleep_transition())
+                 && st.link(id).is_some()
+                 && !self.restart.load(std::sync::atomic::Ordering::SeqCst)
+                 && !platform::host_shutdown_in_progress()
+diff --git a/crates/herdr-core/src/resume/launch.rs b/crates/herdr-core/src/resume/launch.rs
+index e89274c..2c11c3f 100644
+--- a/crates/herdr-core/src/resume/launch.rs
++++ b/crates/herdr-core/src/resume/launch.rs
+@@ -19,6 +19,7 @@ pub(super) fn prepare(
+     shell: &[String],
+     fallback_cwd: &str,
+     record: &Record,
++    strict: bool,
+ ) -> io::Result<(String, Vec<String>, String)> {
+     platform::secure_state_dir(state)?;
+     let is_dir = |path: &str| Path::new(path).is_dir();
+@@ -33,8 +34,8 @@ pub(super) fn prepare(
+     let name = format!("resume-{id}-{}.json", platform::random_hex());
+     let path = std::path::absolute(state)?.join(&name);
+     let helper = platform::resume_executable()?;
+-    let argv =
+-        platform::resume_shell(shell, &helper, &path, record.ancestors.is_empty()).ok_or(io::ErrorKind::Unsupported)?;
++    let argv = platform::resume_shell(shell, &helper, &path, record.ancestors.is_empty(), strict)
++        .ok_or(io::ErrorKind::Unsupported)?;
+     let launch = Launch { argv: record.argv.clone(), cwd: cwd.into(), shell: shell.to_vec() };
+     let contents = serde_json::to_vec(&launch)?;
+     let mut file = platform::private_file(&path)?;
+diff --git a/crates/herdr-core/src/runtime.rs b/crates/herdr-core/src/runtime.rs
+index 3f67359..ac07c55 100644
+--- a/crates/herdr-core/src/runtime.rs
++++ b/crates/herdr-core/src/runtime.rs
+@@ -85,6 +85,9 @@ pub struct State {
+     pub holders: Vec<Link>,
+     pub pending: HashMap<u32, oneshot::Sender<Result<Started, String>>>,
+     pub killing: HashSet<u32>,
++    pub(crate) sleep_ops: HashMap<u32, Arc<tokio::sync::Mutex<()>>>,
++    /// Wake attempts started on this core, with their resolved cwd.
++    pub(crate) confirm_wake: HashMap<u32, String>,
+     pub stopping: bool,
+     pub machines: Vec<crate::machines::Machine>,
+     /// The line to each machine, by its core id, and the task keeping it up.
+@@ -263,10 +266,14 @@ impl Core {
+ 
+     /// A live terminal's saved screen, read once: a later loss must not bring back an older one.
+     pub(crate) fn take_saved_screen(&self, id: u32) -> Option<Screen> {
+-        let path = self.snapshot_path(id);
+-        let bytes = std::fs::read(&path).ok();
+-        let _ = std::fs::remove_file(&path);
+-        Screen::restore(&bytes?, self.history_bytes())
++        let screen = self.saved_screen(id);
++        let _ = std::fs::remove_file(self.snapshot_path(id));
++        screen
++    }
++
++    pub(crate) fn saved_screen(&self, id: u32) -> Option<Screen> {
++        let bytes = std::fs::read(self.snapshot_path(id)).ok()?;
++        Screen::restore(&bytes, self.history_bytes())
+     }
+ 
+     pub fn save(&self, st: &State) {
+@@ -392,6 +399,13 @@ impl Core {
+         let State { reg, holders, disconnected, .. } = &mut *st;
+         reg.holder_pids
+             .retain(|id, _| disconnected.contains_key(id) || holders.iter().any(|link| &link.instance == id));
++        let interrupted_scopes = lost
++            .iter()
++            .filter_map(|id| {
++                let t = &st.reg.terminals[id];
++                t.sleep_transition().then(|| t.scope.clone()).flatten()
++            })
++            .collect::<Vec<_>>();
+         for id in lost {
+             self.record_finish(&mut st, id, Exit { code: None, signal: None }, "stopped_by_restart");
+         }
+@@ -402,7 +416,7 @@ impl Core {
+             .terminals
+             .values()
+             .filter(|t| matches!(t.reason.as_deref(), Some("holder_lost" | "stopped_by_restart")));
+-        self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).collect());
++        self.sweep_in_background(leftovers.filter_map(|t| t.scope.clone()).chain(interrupted_scopes).collect());
+         crate::exec::sweep_leftovers(&self.paths.state);
+         crate::put::sweep(&self.paths.state);
+         self.prune(&mut st);
+@@ -515,8 +529,11 @@ impl Core {
+         let handover = welcome.previous == "handover";
+         // Records from before holders were tracked per terminal name one holder for all.
+         let legacy = st.reg.holder.clone();
+-        let ours =
+-            |t: &crate::terminals::Terminal| t.is_live() && t.holder.as_deref().or(legacy.as_deref()) == Some(instance);
++        let ours = |t: &crate::terminals::Terminal| {
++            let holder =
++                if t.sleep_transition() { t.holder.as_deref() } else { t.holder.as_deref().or(legacy.as_deref()) };
++            t.is_live() && t.reason.as_deref() != Some("hibernated") && holder == Some(instance)
++        };
+         let mut nudge = Vec::new();
+         let mut exited = Vec::new();
+         let mut adopted = Vec::new();
+@@ -530,6 +547,25 @@ impl Core {
+                 continue;
+             }
+             adopted.push(id);
++            if st.reg.terminals[&id].sleep_transition() {
++                if st.reg.terminals[&id].reason.as_deref() == Some("hibernating") && !st.screens.contains_key(&id) {
++                    let saved = handover.then(|| self.saved_screen(id)).flatten();
++                    let offset = saved.as_ref().map_or(0, |_| h.saved_offset.saturating_sub(h.raw_offset));
++                    let mut screen = saved.unwrap_or_else(|| Screen::new(h.cols, h.rows, self.history_bytes()));
++                    let tail = tails.remove(&id).unwrap_or_default();
++                    screen.write(&tail[offset.min(tail.len() as u64) as usize..]);
++                    st.screens.insert(id, screen);
++                }
++                st.reg.terminals.get_mut(&id).expect("adopted transition").pid = h.exit.is_none().then_some(h.pid);
++                st.set_program_instance(id, h.program_instance.clone().filter(|_| h.exit.is_none()));
++                if let Some(exit) = h.exit {
++                    exited.push((id, exit));
++                } else if !st.confirm_wake.contains_key(&id) {
++                    // Finish an interrupted hibernation or stop a wake we cannot confirm.
++                    self.signal(st, id, signal::KILL);
++                }
++                continue;
++            }
+             if let Some(saved) = st.reg.drafts.remove(&id)
+                 && handover
+             {
+@@ -763,7 +799,9 @@ impl Core {
+         while let Some((kind, id, payload)) = proto::read(stream)? {
+             let mut st = self.lock();
+             match kind {
+-                proto::OUTPUT => self.output(&mut st, id, &payload),
++                proto::OUTPUT if st.link(id).is_some_and(|link| link.instance == instance) => {
++                    self.output(&mut st, id, &payload)
++                }
+                 proto::SPAWNED | proto::SPAWN_FAILED => {
+                     let result = if kind == proto::SPAWNED {
+                         proto::parse::<proto::Spawned>(&payload).map_err(|e| e.to_string())
+@@ -772,7 +810,7 @@ impl Core {
+                     };
+                     self.spawn_result(&mut st, instance, id, result);
+                 }
+-                proto::EXITED => {
++                proto::EXITED if st.link(id).is_some_and(|link| link.instance == instance) => {
+                     if let Ok(exit) = proto::parse::<Exit>(&payload) {
+                         self.finish(&mut st, id, exit);
+                     }
+@@ -805,12 +843,19 @@ impl Core {
+         let waiting = st.pending.get(&id).is_some_and(|tx| !tx.is_closed());
+         let result = match (result, st.reg.terminals.get_mut(&id)) {
+             (Ok(proto::Spawned { pid, program_instance }), Some(t)) if t.is_live() => {
++                let waking = t.reason.as_deref() == Some("waking");
+                 let restarted = t.reason.is_some();
+                 t.pid = Some(pid);
+                 if let Some(resume) = &mut t.resume {
+                     resume.set_root(pid);
+                 }
+                 t.program_started_ms = Some(now_ms());
++                if waking {
++                    st.set_program_instance(id, program_instance);
++                    self.save(st);
++                    self.changed.notify_waiters();
++                    return;
++                }
+                 t.reason = None;
+                 t.exit_code = None;
+                 t.signal = None;
+@@ -857,8 +902,21 @@ impl Core {
+             return;
+         }
+         st.set_program_instance(id, None);
++        st.confirm_wake.remove(&id);
++        let previous = st.reg.terminals[&id].reason.as_deref();
++        let wake_failed = previous == Some("waking");
+         let reason = if st.killing.remove(&id) {
+             "killed"
++        } else if previous == Some("hibernated") {
++            return;
++        } else if wake_failed || previous == Some("hibernating") {
++            if wake_failed
++                || st.reg.terminals[&id].resume.as_ref().is_some_and(crate::resume::Resume::hibernation_stopped)
++            {
++                "hibernated"
++            } else {
++                "hibernating"
++            }
+         } else if reason == "exited" && st.reg.terminals[&id].keep && exit.code.is_none() && exit.signal.is_some() {
+             "signaled"
+         } else {
+@@ -868,6 +926,9 @@ impl Core {
+             if let Some(resume) = &mut t.resume {
+                 crate::resume::remove_launch(&self.paths.state, resume.launch.take().as_deref());
+             }
++            if wake_failed {
++                t.resume = t.wake_resume.take();
++            }
+             t.first_task_turn = None;
+             let change = crate::status::reset(t);
+             self.status_changed(st, id, change);
+@@ -877,11 +938,11 @@ impl Core {
+         let end = serde_json::json!({"reason": reason, "exit_code": exit.code, "signal": exit.signal, "finished_ms": finished_ms});
+         let pending = st.reg.terminals[&id].is_live();
+         self.emit(st, if pending { "lost" } else { "finished" }, id, end.clone());
+-        if pending {
++        if pending && !st.reg.terminals[&id].sleep_transition() {
+             let t = st.reg.terminals.get_mut(&id).expect("lost");
+             t.news += 1;
+             t.told_parent = false;
+-        } else {
++        } else if !pending {
+             self.news(st, id);
+             let _ = self.jobs.send(crate::notes::Job::Orphaned(id));
+             crate::remote::orphaned_afar(self, st, id); // before `--rm` forgets where it reached
+@@ -894,7 +955,12 @@ impl Core {
+             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
+         }
+         st.relays.remove(&id);
+-        if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
++        if matches!(reason, "hibernating" | "hibernated") {
++            st.gates.remove(&id);
++        }
++        if let Some(screen) = st.screens.remove(&id)
++            && !wake_failed
++            && let Some(snapshot) = screen.snapshot()
+             && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
+         {
+             let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
+@@ -933,6 +999,7 @@ impl Core {
+         // Gone before it is announced: a fresh snapshot for a subscriber that
+         // fell behind must not bring it back.
+         let Some(was) = st.reg.terminals.remove(&id) else { return };
++        st.sleep_ops.remove(&id);
+         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
+         let _ = std::fs::remove_file(self.snapshot_path(id));
+         crate::api::forget_puts(st, |t| t.terminal == id);
+@@ -1095,8 +1162,11 @@ impl Core {
+                 .filter(|(id, _)| st.reg.terminals.get(*id).is_some_and(|t| t.is_live()))
+                 .filter_map(|(id, gate)| Some((*id, gate.snapshot()?)))
+                 .collect();
+-            let State { screens, relays, .. } = &mut *st;
++            let State { reg, screens, relays, .. } = &mut *st;
+             for (id, screen) in screens.iter_mut() {
++                if reg.terminals[id].reason.as_deref() == Some("waking") {
++                    continue; // keep the pre-wake screen until the resume is confirmed
++                }
+                 if let Some(relay) = relays.get_mut(id) {
+                     relay.flush(screen);
+                 }
+diff --git a/crates/herdr-core/src/terminals.rs b/crates/herdr-core/src/terminals.rs
+index 7d5e3cd..00dd17e 100644
+--- a/crates/herdr-core/src/terminals.rs
++++ b/crates/herdr-core/src/terminals.rs
+@@ -42,7 +42,9 @@ pub struct Terminal {
+     /// exited, killed, server_stop, host_shutdown (Windows
+     /// is ending the session, including logout), signaled (a kept program
+     /// died by signal without an exit code), holder_lost (its holder
+-    /// died), stopped_by_restart (nothing ran it any more after a restart).
++    /// died), stopped_by_restart (nothing ran it any more after a restart),
++    /// hibernating (the stop is being confirmed), hibernated (awaiting manual
++    /// wake), or waking (waiting for a fresh root status from the resumed program).
+     pub reason: Option<String>,
+     pub created_ms: u64,
+     pub finished_ms: Option<u64>,
+@@ -116,6 +118,10 @@ pub struct Terminal {
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     #[schemars(skip)]
+     pub(crate) resume: Option<crate::resume::Resume>,
++    /// The previous authenticated record until a manual wake proves it started.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    #[schemars(skip)]
++    pub(crate) wake_resume: Option<crate::resume::Resume>,
+     #[serde(default)]
+     pub seen_ms: Option<u64>,
+     /// The template that started it.
+@@ -155,7 +161,18 @@ impl Terminal {
+         self.is_live() && self.pid.is_none() && self.reason.as_deref().is_some_and(|r| r != "spawn_pending")
+     }
+ 
++    pub(crate) fn sleep_transition(&self) -> bool {
++        matches!(self.reason.as_deref(), Some("hibernating" | "hibernated" | "waking"))
++    }
++
+     pub fn check_program(&self) -> Result<(), RpcError> {
++        if self.is_live() && self.sleep_transition() {
++            return Err(RpcError::new(
++                "unavailable",
++                format!("{} is {}", self.address, self.reason.as_deref().unwrap_or_default()),
++                "wake the terminal or wait for the current transition",
++            ));
++        }
+         if self.is_live() && self.pid.is_none() && self.reason.is_some() {
+             return Err(RpcError::new(
+                 "unavailable",
+@@ -306,6 +323,7 @@ impl Registry {
+                 told_parent: false,
+                 scope: None,
+                 resume: None,
++                wake_resume: None,
+                 printed: 0,
+                 full_screen: false,
+                 win32_input: false,
+@@ -346,19 +364,29 @@ impl Registry {
+             let pending = t.keep
+                 && matches!(
+                     reason,
+-                    "holder_lost" | "stopped_by_restart" | "server_stop" | "host_shutdown" | "signaled"
++                    "holder_lost"
++                        | "stopped_by_restart"
++                        | "server_stop"
++                        | "host_shutdown"
++                        | "signaled"
++                        | "hibernating"
++                        | "hibernated"
+                 );
+             t.state = if pending { "live" } else { "finished" }.into();
+             if let Some(f) = &t.foreground {
+                 t.last_cwd = Some(f.cwd.clone());
+             }
+             if pending {
+-                if let Some(resume) = &mut t.resume {
+-                    let drop_root = reason == "signaled"
+-                        && signal.is_some_and(|signal| !crate::platform::resume_shutdown_signal(signal));
+-                    resume.lost(t.program_started_ms, now_ms, drop_root);
++                if matches!(reason, "hibernating" | "hibernated") {
++                    t.program_started_ms = None;
++                } else {
++                    if let Some(resume) = &mut t.resume {
++                        let drop_root = reason == "signaled"
++                            && signal.is_some_and(|signal| !crate::platform::resume_shutdown_signal(signal));
++                        resume.lost(t.program_started_ms, now_ms, drop_root);
++                    }
++                    t.schedule_restart(now_ms);
+                 }
+-                t.schedule_restart(now_ms);
+                 t.pid = None;
+                 t.holder = None;
+             } else {
+@@ -431,6 +459,7 @@ const PRIVATE: &[&str] = &[
+     "told_parent",
+     "scope",
+     "resume",
++    "wake_resume",
+     "holder",
+     "printed",
+     "full_screen",
+diff --git a/crates/herdr-core/src/viewers.rs b/crates/herdr-core/src/viewers.rs
+index 1a43534..c553110 100644
+--- a/crates/herdr-core/src/viewers.rs
++++ b/crates/herdr-core/src/viewers.rs
+@@ -228,6 +228,9 @@ impl Core {
+         if !reports.is_empty() {
+             self.report_status(st, id, &reports);
+         }
++        if st.confirm_wake.contains_key(&id) {
++            self.confirm_wake(st, id);
++        }
+         if let Some(title) = title {
+             st.reg.terminals.get_mut(&id).expect("live terminal").title = title.clone();
+             self.save_soon();
+@@ -305,7 +308,7 @@ impl Core {
+         } else {
+             self.touch(&mut st, conn, channel, |_| {})
+         };
+-        if let Some(id) = id {
++        if let Some(id) = id.filter(|id| !st.reg.terminals[id].sleep_transition()) {
+             let (bytes, answered) = Self::viewer(&mut st, conn, channel).unwrap().1.answers.input(bytes, automatic);
+             let mut now = Vec::new();
+             let mut from = 0;
+@@ -357,6 +360,7 @@ impl Core {
+             Self::viewer(&mut st, conn, channel).filter(|(_, v)| !v.observe).map(|(id, _)| id)
+         };
+         if let Some(id) = id
++            && !st.reg.terminals[&id].sleep_transition()
+             && st.screens.get(&id).is_some_and(|s| s.dec_mode(1004))
+             && let Some(link) = st.link(id)
+         {
+diff --git a/crates/herdr-core/tests/resume.rs b/crates/herdr-core/tests/resume.rs
+index d2f8339..152834c 100644
+--- a/crates/herdr-core/tests/resume.rs
++++ b/crates/herdr-core/tests/resume.rs
+@@ -21,7 +21,7 @@ report() {
+ }
+ arm() {
+     name=fixture-resume
+-    if [ "$1" = missing-exe ]; then name=fixture-missing; fi
++    if [ "$1" = missing-exe ] || [ "$1" = hibernate-missing ]; then name=fixture-missing; fi
+     report "argv=$(encode "$name"),$(encode resumed),$(encode "two words"),$(encode "a'\"b"),$(encode '$(echo unexpected)'),:cwd=$(encode "$RESUME_CWD")"
+ }
+ 
+@@ -35,13 +35,19 @@ case "$1" in
+         fi
+         printf '%s\0' "$(pwd -P)" "$OSC7577_TOKEN" "$@" > "$RESUME_PROOF"
+         arm normal
++        printf '\033]7501;state=idle\033\\'
+         echo RESUME_REARMED
+         read -r line || :
+         ;;
+     *)
+         printf '%s' "$OSC7577_TOKEN" > "$RESUME_INITIAL"
+         arm "$1"
+-        if [ "$1" = clear ]; then report clear=1; fi
++        if [ "$1" = clear ] || [ "$1" = hibernate-clear ]; then report clear=1; fi
++        if [ "$1" = hibernate-slow ]; then trap '' TERM; fi
++        case "$1" in
++            hibernate-working) printf '\033]7501;state=working\033\\' ;;
++            hibernate*) printf '\033]7501;state=idle\033\\' ;;
++        esac
+         echo REPORT_WRITTEN
+         if [ "$1" = replay-clear ]; then
+             while [ ! -f "$RESUME_TRIGGER" ]; do sleep 0.03; done
+@@ -179,6 +185,163 @@ fn bash() -> &'static Path {
+     Path::new("/bin/bash")
+ }
+ 
++#[test]
++fn hibernation_keeps_the_address_and_resumes_only_on_request() {
++    if !can_resume() {
++        return;
++    }
++    let f = Fixture::new(bash());
++    let s = &f.session;
++    let t = f.start("hibernate", true);
++    let mut rpc = s.connect();
++    let target = serde_json::json!({"terminal": t});
++    let identity = rpc.call(1, "terminal.identity", target.clone());
++    let mut request = target.clone();
++    for field in ["holder_instance", "program_instance"] {
++        request[field] = identity["result"][field].clone();
++    }
++    let mut stale = request.clone();
++    stale["program_instance"] = "stale".into();
++    assert!(rpc.call(2, "terminal.hibernate", stale)["error"].is_object());
++    let mut viewer = framed::Viewer::attach(s, &t, 80, 24, serde_json::json!({}));
++    let mut second = framed::Viewer::attach(s, &t, 80, 24, serde_json::json!({}));
++    assert!(rpc.call(3, "terminal.hibernate", request.clone())["error"].is_object());
++    second.conn.send(second.channel, herdr_core::wire::CLOSE, &[]);
++    second.until("detach acknowledgement", |v| v.closed.is_some());
++    let mut events = s.connect();
++    assert!(events.call(1, "events.subscribe", target.clone())["result"].is_object());
++    let pid = get(s, &t)["pid"].as_i64().unwrap() as i32;
++    let asleep = rpc.call(4, "terminal.hibernate", request.clone());
++    assert_eq!(asleep["result"]["reason"], "hibernated", "{asleep}");
++    assert_eq!(asleep["result"]["state"], "live");
++    assert_eq!(asleep["result"]["address"], t);
++    assert!(asleep["result"]["pid"].is_null());
++    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
++    viewer.until("hibernated stream close", |v| v.closed.is_some());
++    assert_eq!(viewer.closed.as_ref().unwrap()["reason"], "hibernated");
++    let lost = next_event(&mut events, |e| e["params"]["type"] == "lost");
++    assert_eq!(lost["params"]["data"]["reason"], "hibernated");
++    assert!(f.has_word(&t));
++    assert!(text(s, &t).contains("REPORT_WRITTEN"));
++    drop(rpc);
++    s.json(&["server", "restart"]);
++    wait_until("core restart", || s.connect_ok());
++    assert_eq!(get(s, &t)["reason"], "hibernated");
++    let ordinary = run(s, &["--keep", "--", "sh", "-c", "sleep 100"]);
++    let core_pid = s.json(&["server", "status"])["pid"].as_i64().unwrap();
++    s.json(&["server", "stop"]);
++    wait_until("core stopped", || !pid_alive(core_pid));
++    s.json(&["server", "start"]);
++    wait_until("normal keep recovery", || get(s, &ordinary)["pid"].is_number());
++    let mut events = s.connect();
++    assert_eq!(events.call(1, "events.subscribe", target.clone())["result"]["terminals"][0]["reason"], "hibernated");
++    let mut rpc = s.connect();
++    let awake = rpc.call(5, "terminal.wake", target);
++    assert_eq!(awake["result"]["address"], t, "{awake}");
++    assert!(awake["result"]["reason"].is_null());
++    let restarted = next_event(&mut events, |e| e["params"]["type"] == "restarted");
++    assert_eq!(restarted["params"]["data"]["pid"], awake["result"]["pid"]);
++    f.verify_resume(&t);
++    assert!(rpc.call(6, "terminal.hibernate", request)["error"].is_object());
++}
++
++#[test]
++fn hibernation_rejects_work_and_failed_wake_keeps_the_resume_record() {
++    if !can_resume() {
++        return;
++    }
++    let f = Fixture::new(bash());
++    let s = &f.session;
++    let run_case = |mode: &str| {
++        let t = f.start(mode, true);
++        let target = serde_json::json!({"terminal": t});
++        let mut rpc = s.connect();
++        let identity = rpc.call(1, "terminal.identity", target.clone());
++        let mut request = target.clone();
++        for field in ["holder_instance", "program_instance"] {
++            request[field] = identity["result"][field].clone();
++        }
++        if mode == "hibernate-draft" {
++            let mut viewer = framed::Viewer::attach(s, &t, 80, 24, serde_json::json!({}));
++            viewer.typed(b"unsent-draft");
++            viewer.shows("unsent-draft");
++            let sleep = rpc.call(2, "terminal.hibernate", request);
++            assert_eq!(sleep["error"]["data"]["kind"], "unavailable", "{sleep}");
++            assert!(get(s, &t)["pid"].is_number());
++            return;
++        }
++        let sleep = rpc.call(2, "terminal.hibernate", request);
++        if matches!(mode, "hibernate-working" | "hibernate-clear") {
++            assert!(sleep["error"].is_object(), "{sleep}");
++            assert!(get(s, &t)["pid"].is_number());
++        } else {
++            assert_eq!(sleep["result"]["reason"], "hibernated", "{sleep}");
++            for n in 3..=4 {
++                assert!(rpc.call(n, "terminal.wake", target.clone())["error"].is_object());
++                assert_eq!(get(s, &t)["reason"], "hibernated");
++                assert!(f.has_word(&t));
++            }
++        }
++    };
++    run_case("hibernate-working");
++    run_case("hibernate-clear");
++    run_case("hibernate-draft");
++    run_case("hibernate-missing");
++}
++
++#[test]
++fn overlapping_requests_cannot_spawn_before_hibernation_finishes() {
++    if !can_resume() {
++        return;
++    }
++    let f = Fixture::new(bash());
++    let s = &f.session;
++    let t = f.start("hibernate-slow", true);
++    let mut rpc = s.connect();
++    let target = serde_json::json!({"terminal": t});
++    let identity = rpc.call(1, "terminal.identity", target.clone());
++    let mut request = target.clone();
++    for field in ["holder_instance", "program_instance"] {
++        request[field] = identity["result"][field].clone();
++    }
++    std::thread::scope(|scope| {
++        let mut first = s.connect();
++        let original = request.clone();
++        let sleeping = scope.spawn(move || first.call(1, "terminal.hibernate", original));
++        wait_until("hibernate claim", || get(s, &t)["reason"] == "hibernating");
++        assert!(rpc.call(2, "terminal.hibernate", request.clone())["error"].is_object());
++        assert!(rpc.call(3, "terminal.wake", target)["error"].is_object());
++        let asleep = sleeping.join().unwrap();
++        assert_eq!(asleep["result"]["reason"], "hibernated", "{asleep}");
++    });
++}
++
++#[test]
++fn machine_forwarding_preserves_hibernation_and_wake_contracts() {
++    if !can_resume() {
++        return;
++    }
++    let f = Fixture::new(bash());
++    let t = f.start("hibernate", false);
++    let mut local = Session::new();
++    local.env.push(fake_ssh(&local, &[("owner", &f.session)]));
++    local.json(&["machine", "add", "owner"]);
++    let mut conn = local.connect();
++    let address = format!("owner/{t}");
++    let mut request = serde_json::json!({"terminal": address});
++    let info = conn.call(1, "terminal.identity", request.clone());
++    for field in ["holder_instance", "program_instance"] {
++        request[field] = info["result"][field].clone();
++    }
++    let asleep = conn.call(2, "terminal.hibernate", request);
++    assert_eq!(asleep["result"]["reason"], "hibernated", "{asleep}");
++    assert_eq!(asleep["result"]["address"], address);
++    let awake = conn.call(3, "terminal.wake", serde_json::json!({"terminal": address}));
++    assert_eq!(awake["result"]["address"], address, "{awake}");
++    assert!(awake["result"]["reason"].is_null());
++    f.verify_resume(&t);
++}
++
+ #[test]
+ fn a_shared_state_directory_disables_resume_without_changing_its_mode() {
+     let f = Fixture::new(bash());
+diff --git a/schema/README.md b/schema/README.md
+index fea13be..0cc8ac3 100644
+--- a/schema/README.md
++++ b/schema/README.md
+@@ -112,6 +112,17 @@ When the program ends, the core sends CLOSE with
+ `{"reason":"exited","exit_code":0,"signal":null}` (`reason` as in the
+ terminal record: exited, killed, server_stop, ...).
+ 
++`terminal.hibernate` accepts the terminal plus `holder_instance` and
++`program_instance` from `terminal.identity`. It requires a kept terminal with
++an authenticated OSC 7577 report, root OSC 7501 status `idle` or `done`, no
++pending input, and at most one attached viewer. Successful hibernation closes
++the stream and emits `lost` with reason `hibernated`. The terminal stays live
++at its original address with no PID and is excluded from automatic recovery.
++`terminal.get` can show `hibernating` or `waking` during a transition.
++`terminal.wake` accepts just the terminal and optional `caller`. A successful
++wake emits `restarted` with a new PID and clears the reason. Clients can then
++reattach. A wake that fails preserves the saved report for another attempt.
++
+ ## Events
+ 
+ `events.subscribe` replies with a snapshot (`seq`, matching terminals) and,
+@@ -130,7 +141,7 @@ Each event's `data`, and how to apply it to a snapshot:
+ |---|---|---|
+ | `created` | the whole `Terminal` record | add it |
+ | `lost` | `{reason, exit_code, signal, finished_ms: null}` | kept terminal remains `live`; set these, clear `pid` and drop `foreground` |
+-| `restarted` | the whole `Terminal` record | replace it; reattach to the new shell |
++| `restarted` | the whole `Terminal` record | replace it; reattach to the replacement program |
+ | `keep` | `{keep}` | set `keep` |
+ | `finished` | `{reason, exit_code, signal, finished_ms}` | set `state: "finished"` and these, and drop `foreground`; status is cleared just before (a `status` event) |
+ | `removed` | `{}` | drop it |
+diff --git a/schema/hc.openrpc.json b/schema/hc.openrpc.json
+index 2e4dcea..0ba7eee 100644
+--- a/schema/hc.openrpc.json
++++ b/schema/hc.openrpc.json
+@@ -973,7 +973,7 @@
+             ]
+           },
+           "reason": {
+-            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart).",
++            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart),\nhibernating (the stop is being confirmed), hibernated (awaiting manual\nwake), or waking (waiting for a fresh root status from the resumed program).",
+             "type": [
+               "string",
+               "null"
+@@ -1454,7 +1454,7 @@
+             ]
+           },
+           "reason": {
+-            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart).",
++            "description": "Why its program ended or is pending (`spawn_pending` means its initial\nspawn timed out, but the holder may still be starting it):\nexited, killed, server_stop, host_shutdown (Windows\nis ending the session, including logout), signaled (a kept program\ndied by signal without an exit code), holder_lost (its holder\ndied), stopped_by_restart (nothing ran it any more after a restart),\nhibernating (the stop is being confirmed), hibernated (awaiting manual\nwake), or waking (waiting for a fresh root status from the resumed program).",
+             "type": [
+               "string",
+               "null"
+@@ -2246,6 +2246,173 @@
+         }
+       }
+     },
++    {
++      "description": "Stop the verified idle or done program of a kept terminal with an authenticated resume record and at most one viewer. Keep the address live with reason hibernated until manual wake.",
++      "errors": [
++        {
++          "code": -32000,
++          "data": {
++            "kind": "not_found"
++          },
++          "message": "not_found"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "machine_unknown"
++          },
++          "message": "machine_unknown"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "unavailable"
++          },
++          "message": "unavailable"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "needs_update"
++          },
++          "message": "needs_update"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "denied"
++          },
++          "message": "denied"
++        }
++      ],
++      "name": "terminal.hibernate",
++      "paramStructure": "by-name",
++      "params": [
++        {
++          "description": "Who is calling; a parent looking at its child has seen its news.",
++          "name": "caller",
++          "required": false,
++          "schema": {
++            "description": "Who is calling; a parent looking at its child has seen its news.",
++            "type": [
++              "string",
++              "null"
++            ]
++          }
++        },
++        {
++          "description": "The holder instance returned by `terminal.identity`.",
++          "name": "holder_instance",
++          "required": true,
++          "schema": {
++            "description": "The holder instance returned by `terminal.identity`.",
++            "type": "string"
++          }
++        },
++        {
++          "description": "The program instance returned by `terminal.identity`.",
++          "name": "program_instance",
++          "required": true,
++          "schema": {
++            "description": "The program instance returned by `terminal.identity`.",
++            "type": "string"
++          }
++        },
++        {
++          "description": "The terminal: `t7`, a name, or `machine/t7`.",
++          "name": "terminal",
++          "required": true,
++          "schema": {
++            "description": "The terminal: `t7`, a name, or `machine/t7`.",
++            "type": "string"
++          }
++        }
++      ],
++      "result": {
++        "name": "result",
++        "schema": {
++          "$ref": "#/components/schemas/Terminal"
++        }
++      }
++    },
++    {
++      "description": "Resume a hibernated terminal in place. Requires a fresh root OSC 7501 status and authenticated OSC 7577 resume report from the resumed program. Failed wake retains the saved resume record.",
++      "errors": [
++        {
++          "code": -32000,
++          "data": {
++            "kind": "not_found"
++          },
++          "message": "not_found"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "machine_unknown"
++          },
++          "message": "machine_unknown"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "unavailable"
++          },
++          "message": "unavailable"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "needs_update"
++          },
++          "message": "needs_update"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "denied"
++          },
++          "message": "denied"
++        },
++        {
++          "code": -32000,
++          "data": {
++            "kind": "config"
++          },
++          "message": "config"
++        }
++      ],
++      "name": "terminal.wake",
++      "paramStructure": "by-name",
++      "params": [
++        {
++          "description": "Who is calling; a parent looking at its child has seen its news.",
++          "name": "caller",
++          "required": false,
++          "schema": {
++            "description": "Who is calling; a parent looking at its child has seen its news.",
++            "type": [
++              "string",
++              "null"
++            ]
++          }
++        },
++        {
++          "description": "The terminal: `t7`, a name, or `machine/t7`.",
++          "name": "terminal",
++          "required": true,
++          "schema": {
++            "description": "The terminal: `t7`, a name, or `machine/t7`.",
++            "type": "string"
++          }
++        }
++      ],
++      "result": {
++        "name": "result",
++        "schema": {
++          "$ref": "#/components/schemas/Terminal"
++        }
++      }
++    },
+     {
+       "description": "End the program: hangup, then terminate, then kill. Returns the observed result.",
+       "errors": [

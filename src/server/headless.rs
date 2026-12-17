@@ -77,6 +77,7 @@ use crate::server::terminal_attach::paste_payload_for_runtime;
 mod bootstrap;
 mod client_views;
 mod endpoint_requests;
+mod hibernation;
 mod lifecycle;
 mod native_graphics;
 mod notifications;
@@ -205,6 +206,7 @@ pub struct HeadlessServer {
     clients: HashMap<u64, ClientConnection>,
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
+    hibernation: hibernation::Hibernation,
     interactive_render_budget: Option<(Instant, u8)>,
     #[cfg(unix)]
     next_client_id: u64,
@@ -380,6 +382,7 @@ impl HeadlessServer {
             clients: HashMap::new(),
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
+            hibernation: Default::default(),
             interactive_render_budget: None,
             #[cfg(unix)]
             next_client_id: 1,
@@ -535,6 +538,7 @@ impl HeadlessServer {
                 crate::render_prof::event("full_render_cause.scheduled_tasks");
             }
 
+            self.tick_hibernation(now);
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
                 needs_render = true;

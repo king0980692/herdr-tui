@@ -171,6 +171,7 @@ pub struct App {
     /// Parsed `ui.window_title` plus the hostname resolved when it was applied.
     window_title_template: Option<(crate::config::WindowTitleTemplate, String)>,
     pub(crate) persist_pane_history: bool,
+    pub(crate) pi_hibernate_after_minutes: u32,
     /// Last render-loop attempt, including a throttled hidden-only PTY skip.
     pub(crate) last_render_at: Option<Instant>,
     /// Last attempt that could update a connected presentation surface.
@@ -751,6 +752,7 @@ impl App {
             next_tab_bar_datetime_refresh: None,
             window_title_template: None,
             persist_pane_history: config.experimental.pane_history,
+            pi_hibernate_after_minutes: config.experimental.pi_hibernate_after_minutes,
             last_render_at: None,
             last_presentation_at: None,
             api_rx,
@@ -1064,6 +1066,7 @@ impl App {
             self.state.cjk_ime_cursor_shape =
                 config.experimental.cjk_ime_cursor_shape.to_decscusr();
             self.persist_pane_history = config.experimental.pane_history;
+            self.pi_hibernate_after_minutes = config.experimental.pi_hibernate_after_minutes;
             if !self.persist_pane_history {
                 crate::persist::clear_history();
             }

@@ -306,6 +306,62 @@ impl TerminalFactory {
         true
     }
 
+    pub(crate) fn supports_hc_hibernation(&self) -> bool {
+        matches!(self, Self::Hc(host) if host.client().is_ok_and(|client| {
+            client.hello.methods.contains("terminal.hibernate") && client.hello.methods.contains("terminal.wake")
+        }))
+    }
+
+    pub(crate) fn set_hc_hibernation(
+        &self,
+        binding: &TerminalBinding,
+        sleep_candidate: Option<(u64, u64)>,
+        probe: bool,
+    ) {
+        let Self::Hc(host) = self else { return };
+        let Ok(client) = host.client() else { return };
+        let method = if sleep_candidate.is_some() {
+            "terminal.hibernate"
+        } else {
+            "terminal.wake"
+        };
+        if client.hello.core.id != binding.core_id || !client.hello.methods.contains(method) {
+            return;
+        }
+        let address = binding.address.clone();
+        host.executor.spawn(async move {
+            let target = json!({"terminal": address});
+            let request = async {
+                let params = if let Some((pid, turn)) = sleep_candidate {
+                    let identity = client.call("terminal.identity", target.clone()).await?;
+                    let record = client.call("terminal.get", target.clone()).await?;
+                    if identity["owner_core_id"] != client.hello.core.id
+                        || identity["terminal_address"] != address
+                        || record["pid"].as_u64() != Some(pid)
+                        || record["turn"].as_u64() != Some(turn)
+                        || record["status"]["app"] != "pi"
+                    {
+                        return Ok(());
+                    }
+                    json!({"terminal": address,
+                        "holder_instance": identity["holder_instance"],
+                        "program_instance": identity["program_instance"]})
+                } else {
+                    if probe && client.call("terminal.get", target.clone()).await?["reason"] != "hibernated" {
+                        return Ok(());
+                    }
+                    target
+                };
+                client.call(method, params).await.map(|_| ())
+            };
+            match tokio::time::timeout(Duration::from_secs(20), request).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, %address, method, "hc terminal hibernation request failed"),
+                Err(_) => tracing::warn!(%address, method, "hc terminal hibernation request timed out"),
+            }
+        });
+    }
+
     /// Pins one of this core's terminals (hc's own pin, `herdr.pinned`, which
     /// every Herdr app shows) or unpins it, keeping this app's pin time for
     /// the order. A core without `terminal.pin` gets the label itself.

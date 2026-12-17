@@ -399,6 +399,7 @@ impl HeadlessServer {
     /// Tells the app which tabs clients look at, and marks their programs'
     /// turns seen (herdr.seen, shared with herdr.app).
     pub(super) fn mark_viewed_hc_turns_seen(&mut self) {
+        self.note_hibernation_focus();
         // What the foreground shell shows, for `session.viewed`.
         self.app.viewed_tab_id = self
             .foreground_client_id

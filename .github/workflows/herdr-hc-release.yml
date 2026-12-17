@@ -84,13 +84,14 @@ jobs:
       - name: Build isolated-test hc executable
         run: |
           git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
+          git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0002-feat-hibernate-terminal.patch"
           cargo build --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core
           mkdir -p "$RUNNER_TEMP/herdr-hc-test-bin"
           ln -s "$GITHUB_WORKSPACE/.local/hc-test-source/target/debug/herdr-core" "$RUNNER_TEMP/herdr-hc-test-bin/hc"
           echo "$RUNNER_TEMP/herdr-hc-test-bin" >> "$GITHUB_PATH"
 
-      - name: Test hc execution identity
-        run: cargo test --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core --test m0 --test m1 --test keep --test machines --test reconnect --test compat
+      - name: Test hc execution identity and recovery
+        run: cargo test --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core --test m0 --test m1 --test keep --test machines --test reconnect --test compat --test resume
 
       - name: Checkout pinned Project Supervisor
         if: runner.os == 'Linux'
@@ -270,6 +271,7 @@ jobs:
         working-directory: .local/hc-release-source
         run: |
           git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
+          git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0002-feat-hibernate-terminal.patch"
           cargo build --release --locked -p herdr-core --target ${{ matrix.target }}
           core="target/${{ matrix.target }}/release/herdr-core"
           if [ "$RUNNER_OS" = Linux ]; then

@@ -71,6 +71,10 @@ impl RuntimeSnapshot {
             && self.terminal.facts.get("reason").and_then(Value::as_str) == Some("exited")
     }
 
+    pub(crate) fn is_hibernated(&self) -> bool {
+        self.terminal.facts.get("reason").and_then(Value::as_str) == Some("hibernated")
+    }
+
     pub fn reported_status(&self) -> Option<&Value> {
         if !self.connected
             || !self.attached

@@ -515,20 +515,26 @@ fn render_disconnected_banner(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let reason = terminal
-        .restore_error
-        .as_deref()
-        .unwrap_or("its machine is out of reach");
+    let message = if terminal
+        .hc_snapshot
+        .as_ref()
+        .is_some_and(crate::hc::state::RuntimeSnapshot::is_hibernated)
+    {
+        " Pi sleeping · focus pane to resume ".to_owned()
+    } else {
+        let reason = terminal
+            .restore_error
+            .as_deref()
+            .unwrap_or("its machine is out of reach");
+        format!(" ⚠ disconnected: {reason} · reconnecting…")
+    };
     let line = Rect::new(area.x, area.y, area.width, 1);
     let style = Style::default()
         .fg(app.palette.panel_bg)
         .bg(app.palette.yellow)
         .add_modifier(Modifier::BOLD);
     frame.render_widget(ratatui::widgets::Clear, line);
-    frame.render_widget(
-        Paragraph::new(format!(" ⚠ disconnected: {reason} · reconnecting…")).style(style),
-        line,
-    );
+    frame.render_widget(Paragraph::new(message).style(style), line);
 }
 
 pub(super) fn render_panes(
@@ -552,30 +558,30 @@ pub(super) fn render_panes(
     };
 
     for info in pane_infos {
+        let terminal = tab
+            .terminal_id(info.id)
+            .and_then(|id| app.terminals.get(id));
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             let show_cursor = info.is_focused
                 && !pane_is_scrolled_back(rt)
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
             rt.render(frame, info.inner_rect, show_cursor);
             render_pane_scrollbar(app, frame, info, rt);
-            // A program on a core this viewer lost: its last screen stays, so
-            // say so over it rather than show it as if it were live.
-            if let Some(terminal) = tab
-                .terminal_id(info.id)
-                .and_then(|id| app.terminals.get(id))
-                .filter(|terminal| terminal.hc_disconnected())
-            {
-                render_disconnected_banner(app, frame, info.inner_rect, terminal);
-            }
-        } else if let Some(reason) = tab
-            .terminal_id(info.id)
-            .and_then(|id| app.terminals.get(id))
-            .and_then(|terminal| terminal.restore_error.as_deref())
+        } else if let Some(reason) = terminal.and_then(|terminal| terminal.restore_error.as_deref())
         {
             frame.render_widget(
                 Paragraph::new(reason).wrap(Wrap { trim: false }),
                 info.inner_rect,
             );
+        }
+        if let Some(terminal) = terminal.filter(|terminal| {
+            terminal.hc_disconnected()
+                || terminal
+                    .hc_snapshot
+                    .as_ref()
+                    .is_some_and(crate::hc::state::RuntimeSnapshot::is_hibernated)
+        }) {
+            render_disconnected_banner(app, frame, info.inner_rect, terminal);
         }
     }
 

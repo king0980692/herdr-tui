@@ -1109,6 +1109,8 @@ pub struct ExperimentalConfig {
     pub kitty_graphics: Option<bool>,
     /// Persist pane screen history to session-history.json. Default: false.
     pub pane_history: bool,
+    /// Hibernate kept Pi terminals after this many minutes out of focus. Zero disables it.
+    pub pi_hibernate_after_minutes: u32,
     /// Expose the focused pane's cursor anchor to the outer terminal even when
     /// the pane requested `?25l`, so macOS native input methods keep tracking
     /// the candidate window when TUIs paint their own cursor (Claude Code, pi,

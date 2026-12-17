@@ -1528,6 +1528,12 @@
           "description": "Persist pane screen history to session-history.json."
         },
         {
+          "key": "experimental.pi_hibernate_after_minutes",
+          "type": "integer",
+          "default": "0",
+          "description": "Hibernate kept idle Pi terminals after this many minutes out of focus when supported by hc. Zero disables it."
+        },
+        {
           "key": "experimental.reveal_hidden_cursor_for_cjk_ime",
           "type": "boolean",
           "default": "false",
