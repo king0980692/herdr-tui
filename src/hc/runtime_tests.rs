@@ -132,6 +132,101 @@ async fn until_kind(server: &mut DuplexStream, kind: u8) -> Frame {
 }
 
 #[tokio::test]
+async fn hc_parked_viewer_detaches_keeps_events_and_unparks_on_new_stream() {
+    let (client, mut server) = test_client();
+    let (runtime, _, _) = attach(client, &mut server).await;
+    let mut updates = runtime.hc_updates().unwrap();
+    updates.borrow_and_update();
+
+    runtime.park_hc_viewer();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = read_frame(&mut server).await;
+            if frame.channel == 3 && frame.kind == wire::CLOSE {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !updates.borrow_and_update().parked {
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!updates.borrow().attached);
+
+    let event = Frame {
+        channel: 2,
+        kind: DATA,
+        payload: Bytes::from(
+            json!({"method":"event","params":{
+                "seq":8,"type":"title","terminal":"t1","data":{"title":"parked-event"}
+            }})
+            .to_string()
+                + "\n",
+        ),
+    };
+    server.write_all(&event.encode().unwrap()).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while updates.borrow_and_update().terminal.facts.get("title")
+            != Some(&json!("parked-event"))
+        {
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    runtime.unpark_hc_viewer();
+    let request = timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = read_frame(&mut server).await;
+            if frame.channel == 0 && frame.kind == DATA {
+                let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+                if request["method"] == "terminal.attach" {
+                    return request;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(request["params"]["terminal"], "t1");
+    reply(
+        &mut server,
+        request["id"].clone(),
+        json!({"channel":4,"automatic_input":true}),
+    )
+    .await;
+    timeout(Duration::from_secs(2), async {
+        while {
+            let state = updates.borrow_and_update();
+            !state.attached || state.parked
+        } {
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let paint = Frame {
+        channel: 4,
+        kind: DATA,
+        payload: Bytes::from_static(b"\x1b[2J\x1b[Hunparked"),
+    };
+    server.write_all(&paint.encode().unwrap()).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !runtime.visible_text().contains("unparked") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn hc_terminal_runtime_uses_existing_parser_renderer_and_native_controls() {
     let (client, mut server) = test_client();
     let (runtime, notify, _) = attach(client, &mut server).await;

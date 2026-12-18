@@ -1097,6 +1097,7 @@ mod tests {
             terminal: serde_json::from_value(serde_json::json!({"address": "t1"})).unwrap(),
             connected,
             attached: connected,
+            parked: false,
             error: (!connected).then(|| "shared hc machine is unreachable".into()),
         };
         let render = |app: &AppState| {

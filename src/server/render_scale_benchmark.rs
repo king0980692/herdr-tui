@@ -249,6 +249,7 @@ fn profile_hc_metadata(
                 .unwrap(),
                 connected: true,
                 attached: true,
+                parked: false,
                 error: None,
             });
         } else {

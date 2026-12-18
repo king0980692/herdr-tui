@@ -554,7 +554,7 @@ mod tests {
         let snapshot = crate::hc::state::RuntimeSnapshot {
             binding: crate::hc::state::TerminalBinding { core_id:"source".into(), address:"t1".into() },
             terminal: serde_json::from_value(json!({"address":"t1","state":"live","pid":4_000_000_000u64,"foreground":{"pid":4_000_000_000u64,"name":"sh","argv":["/bin/sh","-l"]},"status":null,"reported":false})).unwrap(),
-            connected:true, attached:true, error:None,
+            connected:true, attached:true, parked:false, error:None,
         };
         assert_eq!(super::available_hc_shell_name(&snapshot), Some("sh"));
         let mut macos_sh = snapshot.clone();

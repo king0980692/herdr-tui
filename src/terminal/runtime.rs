@@ -56,6 +56,14 @@ impl TerminalRuntime {
         self.0.mark_hc_viewer_only();
     }
 
+    pub(crate) fn park_hc_viewer(&self) {
+        self.0.park_hc_viewer();
+    }
+
+    pub(crate) fn unpark_hc_viewer(&self) {
+        self.0.unpark_hc_viewer();
+    }
+
     pub(crate) fn hc_commit_events(&self, enabled: bool) {
         self.0.hc_commit_events(enabled);
     }

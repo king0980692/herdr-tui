@@ -306,6 +306,10 @@ impl TerminalFactory {
         true
     }
 
+    pub(crate) fn is_shared_source(&self) -> bool {
+        matches!(self, Self::Hc(host) if host.shared)
+    }
+
     pub(crate) fn supports_hc_hibernation(&self) -> bool {
         matches!(self, Self::Hc(host) if host.client().is_ok_and(|client| {
             client.hello.methods.contains("terminal.hibernate") && client.hello.methods.contains("terminal.wake")

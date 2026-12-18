@@ -625,7 +625,7 @@ fn hc_app_unreported_status_and_legacy_hooks_remain_unknown() {
     terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
     let snapshot = state::RuntimeSnapshot { binding:state::TerminalBinding {core_id:"core".into(),address:"t1".into()},
         terminal:serde_json::from_value(json!({"address":"t1","reported":false,"status":{"app":"claude","state":"working"},"cwd":"/source"})).unwrap(),
-        connected:true,attached:true,error:None };
+        connected:true,attached:true,parked:false,error:None };
     terminal.apply_hc_snapshot(snapshot.clone());
     assert_eq!(terminal.state, AgentState::Unknown);
     assert!(!terminal.is_agent_terminal());

@@ -237,6 +237,7 @@ mod tests {
             .unwrap(),
             connected: true,
             attached: true,
+            parked: false,
             error: None,
         };
         assert!(eligible(&snapshot));

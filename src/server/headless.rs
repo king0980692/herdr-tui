@@ -85,6 +85,7 @@ mod render;
 mod retained_surface;
 mod session_terminal;
 pub(crate) use session_terminal::SessionTerminalSent;
+mod shared_viewers;
 mod surface_interest;
 
 // Producers can refill even a bounded channel while it is being drained.
@@ -539,6 +540,7 @@ impl HeadlessServer {
             }
 
             self.tick_hibernation(now);
+            self.sync_shared_hc_viewers();
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
                 needs_render = true;

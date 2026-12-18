@@ -29,6 +29,8 @@ enum Command {
     },
     Focus(bool),
     Theme(Box<crate::terminal_theme::TerminalTheme>),
+    DetachViewer,
+    AttachViewer,
     Submission {
         text: Bytes,
         enter: Bytes,
@@ -54,6 +56,7 @@ pub(super) struct HcIo {
     executor: tokio::runtime::Handle,
     event_gate: Arc<AtomicBool>,
     viewer_only: bool,
+    viewer_parked: Arc<AtomicBool>,
 }
 
 struct ConnectionGuard {
@@ -79,12 +82,17 @@ impl HcIo {
         events: api::Events,
         projection: api::state::Projection,
         display: Value,
+        rows: u16,
+        cols: u16,
         on_read: impl Fn(&[u8]) -> PtyReadResult + Send + 'static,
         event_gate: Arc<AtomicBool>,
     ) -> Self {
         let (commands, receive) = mpsc::channel(INPUT_QUEUE);
         let (updates, state) = watch::channel(initial);
         let accepting = Arc::new(AtomicBool::new(true));
+        let viewer_parked = Arc::new(AtomicBool::new(false));
+        let drive_parked = viewer_parked.clone();
+        let drive_client = client.clone();
         let guard = ConnectionGuard {
             updates,
             accepting: accepting.clone(),
@@ -92,7 +100,17 @@ impl HcIo {
         let task_client = client.clone();
         let task = tokio::spawn(async move {
             if let Err(error) = drive(
-                stream, events, projection, receive, display, &guard, on_read,
+                stream,
+                events,
+                projection,
+                receive,
+                display,
+                rows,
+                cols,
+                &guard,
+                drive_client,
+                drive_parked,
+                on_read,
             )
             .await
             {
@@ -119,6 +137,7 @@ impl HcIo {
             executor: tokio::runtime::Handle::current(),
             event_gate,
             viewer_only: false,
+            viewer_parked,
         }
     }
 
@@ -251,6 +270,20 @@ impl HcIo {
     pub(super) fn focus(&self, focused: bool) -> bool {
         self.control(Command::Focus(focused))
     }
+
+    pub(super) fn park_viewer(&self) {
+        if !self.viewer_parked.swap(true, Ordering::AcqRel) && !self.control(Command::DetachViewer)
+        {
+            self.viewer_parked.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn unpark_viewer(&self) {
+        if self.viewer_parked.swap(false, Ordering::AcqRel) && !self.control(Command::AttachViewer)
+        {
+            self.viewer_parked.store(true, Ordering::Release);
+        }
+    }
     pub(super) fn theme(&self, theme: crate::terminal_theme::TerminalTheme) {
         self.control(Command::Theme(Box::new(theme)));
     }
@@ -305,26 +338,38 @@ fn unavailable() -> io::Error {
 }
 
 async fn drive(
-    mut stream: api::Stream,
+    stream: api::Stream,
     mut events: api::Events,
     mut projection: api::state::Projection,
     mut commands: mpsc::Receiver<Command>,
     mut display: Value,
+    mut rows: u16,
+    mut cols: u16,
     guard: &ConnectionGuard,
+    client: api::Client,
+    viewer_parked: Arc<AtomicBool>,
     on_read: impl Fn(&[u8]) -> PtyReadResult,
 ) -> io::Result<()> {
     let address = guard.updates.borrow().binding.address.clone();
+    let mut stream = Some(stream);
     let mut output_open = true;
+    let mut desired_focus = false;
     let mut pending: Option<PendingSubmission> = None;
     loop {
         tokio::select! {
-            frame = stream.recv(), if output_open => {
+            frame = async {
+                match stream.as_mut() {
+                    Some(stream) => stream.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if output_open => {
                 let frame = frame?;
                 match frame.kind {
                     wire::DATA => {
+                        let Some(active) = stream.as_ref() else { continue; };
                         let responses = on_read(&frame.payload).terminal_responses;
-                        for response in responses { stream.input(response, true).await?; }
-                        stream.consumed(frame.payload.len()).await?;
+                        for response in responses { active.input(response, true).await?; }
+                        active.consumed(frame.payload.len()).await?;
                     }
                     wire::CREDIT => {}
                     wire::CLOSE => {
@@ -364,8 +409,10 @@ async fn drive(
                     Err(unavailable())
                 } else if submission.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                     Err(io::Error::new(io::ErrorKind::TimedOut,"hc input submission deadline expired"))
+                } else if let Some(active) = stream.as_ref() {
+                    active.input(submission.enter, false).await
                 } else {
-                    stream.input(submission.enter, false).await
+                    Err(unavailable())
                 };
                 let _ = submission.reply.send(result);
             }
@@ -373,21 +420,93 @@ async fn drive(
                 let Some(command) = command else { return Ok(()); };
                 match command {
                     Command::Input(bytes, automatic) => {
+                        if !output_open {
+                            continue;
+                        }
                         if !guard.accepting.load(Ordering::Acquire) { return Err(unavailable()); }
-                        stream.input(bytes, automatic).await?;
+                        let Some(active) = stream.as_ref() else { return Err(unavailable()); };
+                        active.input(bytes, automatic).await?;
                     }
-                    Command::Resize { rows, cols, cell, responses } => {
+                    Command::Resize { rows: target_rows, cols: target_cols, cell, responses } => {
+                        rows = target_rows;
+                        cols = target_cols;
                         display["cell"] = if cell.0 > 0 && cell.1 > 0 { json!([cell.0,cell.1]) } else { Value::Null };
-                        stream.display(display.clone()).await?;
-                        stream.resize(cols, rows).await?;
-                        for response in responses { stream.input(response, true).await?; }
+                        if output_open {
+                            let Some(active) = stream.as_ref() else { continue; };
+                            active.display(display.clone()).await?;
+                            active.resize(cols, rows).await?;
+                            for response in responses { active.input(response, true).await?; }
+                        }
                     }
-                    Command::Focus(focused) => stream.focus(focused).await?,
+                    Command::Focus(focused) => {
+                        desired_focus = focused;
+                        if output_open {
+                            let Some(active) = stream.as_ref() else { continue; };
+                            active.focus(focused).await?;
+                        }
+                    }
                     Command::Theme(theme) => {
                         let colors = display_facts(*theme);
                         display["fg"] = colors["fg"].clone();
                         display["bg"] = colors["bg"].clone();
-                        stream.display(display.clone()).await?;
+                        if output_open {
+                            let Some(active) = stream.as_ref() else { continue; };
+                            active.display(display.clone()).await?;
+                        }
+                    }
+                    Command::DetachViewer => {
+                        output_open = false;
+                        guard.accepting.store(false, Ordering::Release);
+                        viewer_parked.store(true, Ordering::Release);
+                        stream = None;
+                        guard.updates.send_modify(|state| {
+                            state.attached = false;
+                            state.parked = true;
+                        });
+                    }
+                    Command::AttachViewer => {
+                        if output_open {
+                            viewer_parked.store(false, Ordering::Release);
+                            guard.updates.send_modify(|state| state.parked = false);
+                            continue;
+                        }
+                        let attach = client
+                            .open(
+                                "terminal.attach",
+                                json!({"terminal": address, "cols": cols, "rows": rows, "history": 0, "display": display}),
+                            )
+                            .await;
+                        match attach {
+                            Ok((_, new_stream)) => {
+                                if let Err(error) = new_stream.focus(desired_focus).await {
+                                    viewer_parked.store(true, Ordering::Release);
+                                    guard.updates.send_modify(|state| {
+                                        state.attached = false;
+                                        state.parked = true;
+                                        state.error = Some(error.to_string());
+                                    });
+                                    continue;
+                                }
+                                stream = Some(new_stream);
+                                output_open = true;
+                                guard.accepting.store(true, Ordering::Release);
+                                viewer_parked.store(false, Ordering::Release);
+                                guard.updates.send_modify(|state| {
+                                    state.attached = true;
+                                    state.parked = false;
+                                    state.connected = true;
+                                    state.error = None;
+                                });
+                            }
+                            Err(error) => {
+                                viewer_parked.store(true, Ordering::Release);
+                                guard.updates.send_modify(|state| {
+                                    state.attached = false;
+                                    state.parked = true;
+                                    state.error = Some(error.to_string());
+                                });
+                            }
+                        }
                     }
                     Command::Submission { text, enter, delay, deadline, reply } => {
                         if !guard.accepting.load(Ordering::Acquire) {
@@ -398,7 +517,11 @@ async fn drive(
                             let _ = reply.send(Err(io::Error::new(io::ErrorKind::TimedOut,"hc input submission deadline expired")));
                             continue;
                         }
-                        if let Err(error) = stream.input(text, false).await {
+                        let Some(active) = stream.as_ref() else {
+                            let _ = reply.send(Err(unavailable()));
+                            continue;
+                        };
+                        if let Err(error) = active.input(text, false).await {
                             let _ = reply.send(Err(io::Error::new(error.kind(),error.to_string())));
                             return Err(error);
                         }
@@ -569,6 +692,7 @@ impl PaneRuntime {
             terminal: record,
             connected: true,
             attached: true,
+            parked: false,
             error: None,
         };
         let io = HcIo::start(
@@ -578,6 +702,8 @@ impl PaneRuntime {
             subscription,
             projection,
             display,
+            rows,
+            cols,
             on_read,
             event_gate,
         );
@@ -608,6 +734,18 @@ impl PaneRuntime {
     pub(crate) fn hc_commit_events(&self, enabled: bool) {
         if let PaneRuntimeIo::Hc(io) = &self.io {
             io.event_gate.store(enabled, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn park_hc_viewer(&self) {
+        if let PaneRuntimeIo::Hc(io) = &self.io {
+            io.park_viewer();
+        }
+    }
+
+    pub(crate) fn unpark_hc_viewer(&self) {
+        if let PaneRuntimeIo::Hc(io) = &self.io {
+            io.unpark_viewer();
         }
     }
 

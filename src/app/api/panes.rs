@@ -4924,6 +4924,7 @@ mod hc_process_facts_tests {
             terminal: serde_json::from_value(terminal).unwrap(),
             connected: true,
             attached: true,
+            parked: false,
             error: None,
         }
     }

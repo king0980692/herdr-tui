@@ -56,6 +56,8 @@ pub struct RuntimeSnapshot {
     pub terminal: Terminal,
     pub connected: bool,
     pub attached: bool,
+    /// A shared presentation parked this viewer because no client is showing it.
+    pub parked: bool,
     pub error: Option<String>,
 }
 

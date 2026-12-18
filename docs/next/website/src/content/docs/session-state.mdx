@@ -34,7 +34,10 @@ Working and blocked agents remain running. Submit or save any draft input
 before leaving a pane that can hibernate.
 
 A sleeping pane stays in the layout. Focus it to resume the same Pi session.
-Turning off hibernation still allows existing sleeping panes to wake.
+Turning off hibernation still allows existing sleeping panes to wake. Remote
+shared presentation sessions detach the hc viewer for panes no attached client
+is showing, so background presentations do not hold a viewer or block sleep;
+a visible pane keeps its viewer attached and stays awake while shown.
 
 ## Live persistence
 
