@@ -109,19 +109,81 @@ class StackSync(unittest.TestCase):
                     with self.assertRaises(stack.Held):
                         stack.companion_archive(release, name, Path(root))
 
-    def test_macos_core_holds_unsigned_companion_without_updating(self):
+    def macos_core(self, home, signature, marker=None, identity=True):
+        """Run project_core on a fake Mac whose companion bundle has `signature`
+        ('developer-id', 'adhoc' or 'foreign'); returns the result and run() calls."""
         tag = 'herdr-hc-20261207-000000ab'
         release = {'tag_name': tag, 'assets': [{'name': 'herdr-project-core-macos-aarch64.tar.gz', 'digest': 'sha256:' + '1' * 64}]}
+        exe = home / 'hc'
+        exe.write_bytes(b'official core')
+        binary = home / 'Herdr Core.app/Contents/MacOS/herdr-core'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'patched core')
+        if marker is not None:
+            (home / 'project-core.json').write_text(json.dumps({**marker, 'binary': hashlib.sha256(b'official core').hexdigest()}))
+        calls = []
+
+        def run(*argv, **kwargs):
+            calls.append([str(a) for a in argv])
+            if argv[0] == '/usr/bin/codesign':
+                passes = {'developer-id': stack.CORE_DEVELOPER_ID, 'adhoc': '=identifier "dev.herdr.core"'}.get(signature)
+                if argv[4] == passes or (signature == 'developer-id' and argv[4] == '=identifier "dev.herdr.core"'):
+                    return b''
+                raise stack.Held('codesign --verify: exit 3')
+            if argv[1:] == ('--version',):
+                return b'hc 0.1.23\n'
+            if argv[1] == 'update':
+                exe.write_bytes(binary.read_bytes())
+            return b''
+
+        shown = subprocess.CompletedProcess([], 0, b'', b'Identifier=dev.herdr.core\n' + {
+            'adhoc': b'Signature=adhoc\n', 'foreign': b'Authority=Developer ID Application: Someone Else\n',
+        }.get(signature, b''))
+        with patch.multiple(stack, BIN=home, STATE=home), \
+                patch.object(stack, 'host_asset', return_value='herdr-tui-macos-aarch64'), \
+                patch.object(stack.platform, 'system', return_value='Darwin'), \
+                patch.object(stack, 'companion_archive', return_value=home), \
+                patch.object(stack, 'core_identity_available', return_value=identity), \
+                patch.object(stack.subprocess, 'run', return_value=shown), \
+                patch.object(stack, 'run', side_effect=run):
+            try:
+                return stack.project_core(True, release), calls
+            except stack.Held as held:
+                return held, calls
+
+    def test_macos_core_installs_an_adhoc_companion(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
-            (home / 'hc').write_bytes(b'official core')
-            with patch.multiple(stack, BIN=home, STATE=home), patch.object(stack, 'host_asset', return_value='herdr-tui-macos-aarch64'), patch.object(stack.platform, 'system', return_value='Darwin'), patch.object(stack, 'companion_archive', return_value=home), patch.object(stack, 'run', side_effect=stack.Held('invalid signature')) as run:
-                for _ in range(2):
-                    with self.assertRaisesRegex(stack.Held, 'retaining officially signed'):
-                        stack.project_core(True, release)
-                self.assertEqual((home / 'hc').read_bytes(), b'official core')
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[0], '/usr/bin/codesign')
+            result, calls = self.macos_core(home, 'adhoc')
+            self.assertEqual(result, 'updated herdr-hc-20261207-000000ab; terminal.identity available')
+            self.assertEqual((home / 'hc').read_bytes(), b'patched core')
+            # Same version: a plain update, never --force.
+            self.assertIn([str(home / 'hc'), 'update', '--from', str(home / 'Herdr Core.app/Contents/MacOS/herdr-core'), '--json'], calls)
+            self.assertNotIn('held', json.loads((home / 'project-core.json').read_text()))
+
+    def test_macos_core_installs_a_developer_id_companion(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            result, _ = self.macos_core(home, 'developer-id')
+            self.assertEqual((home / 'hc').read_bytes(), b'patched core')
+            self.assertIn('updated', result)
+
+    def test_macos_core_refuses_another_teams_signature(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            result, calls = self.macos_core(home, 'foreign')
+            self.assertIsInstance(result, stack.Held)
+            self.assertIn('neither Herdr Developer ID nor ad-hoc', str(result))
+            self.assertEqual((home / 'hc').read_bytes(), b'official core')
+            self.assertFalse(any(call[1:2] == ['update'] for call in calls))
+
+    def test_macos_core_rechecks_a_marker_held_by_the_old_signature_rule(self):
+        held = {'archive': '1' * 64, 'held': 'retaining officially signed macOS hc; companion lacks the Herdr Developer ID signature'}
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            result, _ = self.macos_core(home, 'adhoc', marker=held)
+            self.assertIn('updated', result)
+            self.assertEqual((home / 'hc').read_bytes(), b'patched core')
 
     def test_release_pins_verify_digest_then_validate(self):
         data = json.dumps(stack.DEFAULT_PINS).encode()

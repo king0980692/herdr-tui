@@ -820,6 +820,26 @@ def core_identity_available(exe):
         return False
 
 
+CORE_DEVELOPER_ID = '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"'
+
+
+def verify_core_bundle(bundle):
+    """Accept the companion bundle under hc's own policy for explicit local
+    builds: Herdr's Developer ID, or an ad-hoc `dev.herdr.core` signature (our
+    CI builds are ad-hoc; the release digest already vouches for the archive).
+    Another team's signature or a broken one is never ours."""
+    try:
+        run('/usr/bin/codesign', '--verify', '--strict', '-R', CORE_DEVELOPER_ID, bundle)
+        return
+    except Held:
+        pass
+    shown = subprocess.run(['/usr/bin/codesign', '-dv', str(bundle)], env=ENV, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=45)
+    if b'Signature=adhoc' not in shown.stderr.splitlines():
+        raise Held('companion hc bundle is neither Herdr Developer ID nor ad-hoc dev.herdr.core')
+    run('/usr/bin/codesign', '--verify', '--strict', '-R', '=identifier "dev.herdr.core"', bundle)
+
+
 def project_core(apply, release):
     platform_asset = host_asset().removeprefix('herdr-tui-')
     name = f'herdr-project-core-{platform_asset}.tar.gz'
@@ -830,9 +850,8 @@ def project_core(apply, release):
     digest = asset_digest(release, name)
     previous = json.loads(marker.read_text()) if marker.is_file() else {}
     installed_digest = hashlib.sha256(exe.read_bytes()).hexdigest()
-    if previous.get('archive') == digest and previous.get('binary') == installed_digest:
-        if previous.get('held'):
-            raise Held(previous['held'])
+    # Older scripts recorded a 'held' result for ad-hoc macOS companions; re-check those.
+    if previous.get('archive') == digest and previous.get('binary') == installed_digest and not previous.get('held'):
         if core_identity_available(exe):
             return release['tag_name'] + '; terminal.identity available'
     if not apply:
@@ -842,13 +861,7 @@ def project_core(apply, release):
         source = unpack / 'herdr-core'
         if platform.system() == 'Darwin':
             bundle = unpack / 'Herdr Core.app'
-            requirement = '=identifier "dev.herdr.core" and anchor apple generic and certificate leaf[subject.OU] = "2W9652Q7QR"'
-            try:
-                run('/usr/bin/codesign', '--verify', '--strict', '-R', requirement, bundle)
-            except Held as error:
-                detail = 'retaining officially signed macOS hc; companion lacks the Herdr Developer ID signature'
-                publish(marker, json.dumps({'archive': digest, 'binary': installed_digest, 'held': detail}).encode())
-                raise Held(detail) from error
+            verify_core_bundle(bundle)
             source = bundle / 'Contents/MacOS/herdr-core'
         run(source, 'identity', '--help', timeout=8)
         if version(run(exe, '--version').decode()) > version(run(source, '--version').decode()):
