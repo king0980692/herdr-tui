@@ -950,6 +950,58 @@ fn sleeping_agent_shows_sleep_icon_in_agent_sidebar() {
 }
 
 #[test]
+fn workspace_row_shows_sleep_icon_only_when_all_its_agents_sleep() {
+    let agent = |pane: &str, sleeping: bool| ClientShellAgent {
+        pane_id: pane.into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: None,
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 10,
+        state_labels: if sleeping {
+            vec![("sleeping".into(), "sleeping".into())]
+        } else {
+            Vec::new()
+        },
+        tokens: Vec::new(),
+        focused: false,
+    };
+    let workspace_row = |agents: Vec<ClientShellAgent>| {
+        let mut projected = snapshot();
+        projected.workspaces[0].agent_status = AgentStatus::Idle;
+        projected.agents = agents;
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.set_snapshot(Box::new(projected));
+        state.set_pane_surface(surface());
+        let frame = state.compose(106, 30).expect("sidebar frame");
+        let rect = state
+            .hits
+            .workspaces
+            .iter()
+            .find(|hit| hit.workspace_id == "ws_1")
+            .expect("workspace row")
+            .rect;
+        frame_rows(&frame)[rect.y as usize]
+            .chars()
+            .skip(rect.x as usize)
+            .take(rect.width as usize)
+            .collect::<String>()
+    };
+
+    let asleep = workspace_row(vec![agent("pane_1", true)]);
+    assert!(asleep.contains('☾'), "row: {asleep}");
+    let mixed = workspace_row(vec![agent("pane_1", true), agent("pane_2", false)]);
+    assert!(!mixed.contains('☾'), "row: {mixed}");
+    let empty = workspace_row(Vec::new());
+    assert!(!empty.contains('☾'), "row: {empty}");
+}
+
+#[test]
 fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
     let mut projected = snapshot();
     projected.tabs[0].label = "second".into();

@@ -172,15 +172,23 @@ pub(super) fn render_collapsed(
                     })
                     .add_modifier(dim),
             );
+            let sleeping =
+                super::sidebar::workspace_sleeping(snapshot, workspace, workspace.agent_status);
             put_text(
                 buffer,
                 rect.x.saturating_add(number_width),
                 rect.y,
                 rect.width.saturating_sub(number_width),
-                status_icon(workspace.agent_status, config.status_indicators),
+                if sleeping {
+                    super::sleep_icon()
+                } else {
+                    status_icon(workspace.agent_status, config.status_indicators)
+                },
                 Style::default()
                     .fg(if stale {
                         palette.overlay0
+                    } else if sleeping {
+                        super::sleep_color(palette)
                     } else {
                         status_color(workspace.agent_status, palette)
                     })
@@ -470,6 +478,7 @@ pub(super) fn render_expanded(
                     buffer,
                     nested,
                     status,
+                    super::sidebar::workspace_sleeping(snapshot, workspace, status),
                     config.status_indicators,
                     entry,
                     tokens,
