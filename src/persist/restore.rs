@@ -1892,6 +1892,11 @@ mod tests {
         ));
         assert!(pending.hc_asleep());
         assert_eq!(pending.state, crate::detect::AgentState::Idle);
+        let mut removed = restore(true);
+        assert!(removed.note_hc_attach_error(
+            r#"hc RPC rejected: {"code":-32000,"data":{"kind":"not_found"},"message":"no terminal t24x"}"#.into()
+        ));
+        assert!(!removed.hc_asleep());
         assert!(pending
             .effective_presentation()
             .state_labels

@@ -179,12 +179,22 @@ impl TerminalState {
     /// Records a failed hc attach. hc refuses to attach to a hibernated
     /// program, so that rejection also tells a restarted server it is asleep.
     pub(crate) fn note_hc_attach_error(&mut self, error: String) -> bool {
-        let asleep = self.hc_snapshot.is_none() && error.contains(" is hibernated\"");
-        let changed =
-            self.restore_error.as_ref() != Some(&error) || (asleep && !self.hc_restored_asleep);
+        let unrestored = self.hc_snapshot.is_none();
+        let asleep = unrestored && error.contains(" is hibernated\"");
+        // The terminal is gone from hc: whatever slept there will not wake.
+        let gone = unrestored && error.contains("\"kind\":\"not_found\"");
+        let restored_asleep = if asleep {
+            true
+        } else if gone {
+            false
+        } else {
+            self.hc_restored_asleep
+        };
+        let changed = self.restore_error.as_ref() != Some(&error)
+            || restored_asleep != self.hc_restored_asleep;
         self.restore_error = Some(error);
-        if asleep {
-            self.hc_restored_asleep = true;
+        if restored_asleep != self.hc_restored_asleep {
+            self.hc_restored_asleep = restored_asleep;
             self.state = self.hc_agent_state();
         }
         changed
