@@ -479,6 +479,9 @@ fn unavailable_restored_terminal(
     reason: String,
 ) -> TerminalState {
     warn!(cwd = %cwd.display(), reason = %reason, "preserving unavailable restored pane");
+    // Sessions saved before the sleep fact was persisted still learn it from
+    // hc's attach rejection for a hibernated terminal.
+    let rejected_asleep = reason.contains(" is hibernated\"");
     let mut terminal = TerminalState::new(TerminalId::alloc(), cwd);
     terminal.restore_error = Some(reason);
     if let Some(pane) = pane {
@@ -489,7 +492,12 @@ fn unavailable_restored_terminal(
                 terminal.set_agent_name(name.clone());
             }
             terminal.hc_last_status = pane.hc_last_status.clone();
-            return terminal.with_hc_binding(pane.hc_binding.clone());
+            terminal.hc_restored_asleep = pane.hc_asleep || rejected_asleep;
+            let mut terminal = terminal.with_hc_binding(pane.hc_binding.clone());
+            if terminal.hc_restored_asleep {
+                terminal.state = terminal.hc_agent_state();
+            }
+            return terminal;
         }
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
@@ -1682,6 +1690,7 @@ mod tests {
                             cwd,
                             hc_binding: None,
                             hc_last_status: None,
+                            hc_asleep: false,
                             full_zoom: false,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -1773,6 +1782,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 hc_binding: None,
                                 hc_last_status: None,
+                                hc_asleep: false,
                                 full_zoom: false,
                                 cwd: cwd.clone(),
                                 label: None,
@@ -1788,6 +1798,7 @@ mod tests {
                             super::super::snapshot::PaneSnapshot {
                                 hc_binding: None,
                                 hc_last_status: None,
+                                hc_asleep: false,
                                 full_zoom: false,
                                 cwd: cwd.clone(),
                                 label: None,
@@ -1837,6 +1848,48 @@ mod tests {
         assert_eq!(workspace.next_public_tab_number, 6);
     }
 
+    #[test]
+    fn sleeping_hc_pane_stays_marked_sleeping_across_a_restart() {
+        let pane = |asleep| super::super::snapshot::PaneSnapshot {
+            hc_binding: Some(serde_json::json!({"core_id": "core", "terminal_id": "t1"})),
+            hc_last_status: Some(serde_json::json!({"state": "idle", "app": "claude-code"})),
+            hc_asleep: asleep,
+            full_zoom: false,
+            cwd: "/tmp".into(),
+            label: None,
+            agent_name: Some("claude".into()),
+            managed_agent_kind: None,
+            agent_session: None,
+            agent_resume: None,
+            launch_argv: None,
+        };
+        let restore = |asleep| {
+            unavailable_restored_terminal(Some(&pane(asleep)), "/tmp".into(), "asleep".into())
+        };
+
+        let terminal = restore(true);
+        assert!(terminal.hc_asleep());
+        assert_eq!(terminal.state, crate::detect::AgentState::Idle);
+        let presentation = terminal.effective_presentation();
+        assert!(presentation.state_labels.contains_key("sleeping"));
+        assert_eq!(presentation.display_agent.as_deref(), Some("claude-code"));
+        assert_eq!(terminal.effective_agent_label(), Some("claude-code"));
+
+        let rejected = unavailable_restored_terminal(
+            Some(&pane(false)),
+            "/tmp".into(),
+            r#"hc RPC rejected: {"code":-32000,"message":"t26p is hibernated"}"#.into(),
+        );
+        assert!(rejected.hc_asleep());
+
+        let awake = restore(false);
+        assert!(!awake.hc_asleep());
+        assert!(!awake
+            .effective_presentation()
+            .state_labels
+            .contains_key("sleeping"));
+    }
+
     #[tokio::test]
     async fn cold_restore_with_gapped_public_tab_numbers_drops_unmanaged_agent_name() {
         let cwd = std::env::current_dir().unwrap();
@@ -1846,6 +1899,7 @@ mod tests {
                 super::super::snapshot::PaneSnapshot {
                     hc_binding: None,
                     hc_last_status: None,
+                    hc_asleep: false,
                     full_zoom: false,
                     cwd: cwd.clone(),
                     label: None,
@@ -1860,6 +1914,7 @@ mod tests {
         let final_pane = super::super::snapshot::PaneSnapshot {
             hc_binding: None,
             hc_last_status: None,
+            hc_asleep: false,
             cwd: cwd.clone(),
             full_zoom: false,
             label: Some("planner".into()),
@@ -2024,6 +2079,7 @@ mod tests {
                             cwd,
                             hc_binding: None,
                             hc_last_status: None,
+                            hc_asleep: false,
                             full_zoom: false,
                             label: None,
                             agent_name: None,
@@ -2411,6 +2467,7 @@ mod tests {
             super::super::snapshot::PaneSnapshot {
                 hc_binding: None,
                 hc_last_status: None,
+                hc_asleep: false,
                 full_zoom: false,
                 cwd: cwd.clone(),
                 label: None,

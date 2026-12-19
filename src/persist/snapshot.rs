@@ -108,6 +108,9 @@ pub struct PaneSnapshot {
     pub hc_binding: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_last_status: Option<serde_json::Value>,
+    /// The pane's hc program was asleep when saved; a restart cannot attach to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hc_asleep: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,6 +401,7 @@ fn capture_tab(
                 cwd,
                 hc_binding: terminal.and_then(TerminalState::saved_hc_binding),
                 hc_last_status: terminal.and_then(|terminal| terminal.hc_last_status.clone()),
+                hc_asleep: terminal.is_some_and(TerminalState::hc_asleep),
                 label,
                 agent_name,
                 managed_agent_kind,
@@ -721,6 +725,7 @@ mod tests {
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 hc_binding: None,
                 hc_last_status: None,
+                hc_asleep: false,
                 full_zoom: false,
                 label: None,
                 agent_name: None,
@@ -736,6 +741,7 @@ mod tests {
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 hc_binding: None,
                 hc_last_status: None,
+                hc_asleep: false,
                 full_zoom: false,
                 label: Some("website".into()),
                 agent_name: None,
@@ -1448,6 +1454,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 hc_binding: None,
                 hc_last_status: None,
+                hc_asleep: false,
                 full_zoom: false,
                 label: None,
                 agent_name: None,
@@ -1465,6 +1472,7 @@ mod tests {
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),
                 hc_binding: None,
                 hc_last_status: None,
+                hc_asleep: false,
                 full_zoom: false,
                 label: None,
                 agent_name: None,

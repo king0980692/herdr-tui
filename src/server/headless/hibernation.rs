@@ -57,9 +57,7 @@ fn hibernate_after(s: &RuntimeSnapshot, pi_minutes: u32, claude_minutes: u32) ->
     {
         return None;
     }
-    // Hidden panes of a shared presentation park their viewer; hc still reports
-    // their status, and a parked pane is exactly the one that should sleep.
-    let status = s.terminal_reported_status()?;
+    let status = s.reported_status()?;
     if !matches!(status["state"].as_str(), Some("idle" | "done"))
         || !crate::hc::state::hibernating_app(&status["app"])
     {
@@ -180,7 +178,9 @@ impl HeadlessServer {
             self.app.pi_hibernate_after_minutes,
             self.app.claude_hibernate_after_minutes,
         );
-        if pi_minutes == 0 && claude_minutes == 0 {
+        // A shared presentation may be one of several viewers of another machine's
+        // core; only the core-owning server decides when its programs sleep.
+        if factory.is_shared_source() || (pi_minutes == 0 && claude_minutes == 0) {
             self.hibernation.idle_since.clear();
             return;
         }
@@ -314,14 +314,8 @@ mod tests {
         (parked.attached, parked.parked) = (false, true);
         assert_eq!(
             hibernate_after(&parked, 30, 45),
-            Some(30),
-            "parked hidden pane"
-        );
-        parked.parked = false;
-        assert_eq!(
-            hibernate_after(&parked, 30, 45),
             None,
-            "detached without a parked viewer"
+            "a parked viewer belongs to a shared presentation, which never sleeps panes"
         );
         let mut unkept = snapshot(serde_json::json!({"app": "claude-code", "state": "idle"}));
         unkept

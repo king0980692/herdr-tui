@@ -349,26 +349,33 @@ impl TerminalFactory {
                         Some("a new turn started")
                     } else if !crate::hc::state::hibernating_app(&record["status"]["app"]) {
                         Some("agent no longer reports hibernation support")
+                    } else if !identity["holder_instance"].is_string()
+                        || !identity["program_instance"].is_string()
+                    {
+                        // Holders started by a core without hibernation report no
+                        // instances; only programs started after an upgrade can sleep.
+                        Some("terminal holder predates hibernation support")
                     } else {
                         None
                     };
                     if let Some(reason) = skip {
                         tracing::info!(%address, reason, "hc terminal hibernation skipped");
-                        return Ok(());
+                        return Ok(false);
                     }
                     json!({"terminal": address,
                         "holder_instance": identity["holder_instance"],
                         "program_instance": identity["program_instance"]})
                 } else {
                     if probe && client.call("terminal.get", target.clone()).await?["reason"] != "hibernated" {
-                        return Ok(());
+                        return Ok(false);
                     }
                     target
                 };
-                client.call(method, params).await.map(|_| ())
+                client.call(method, params).await.map(|_| true)
             };
             match tokio::time::timeout(Duration::from_secs(20), request).await {
-                Ok(Ok(())) => tracing::info!(%address, method, "hc terminal hibernation request completed"),
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => tracing::info!(%address, method, "hc terminal hibernation request completed"),
                 Ok(Err(error)) => tracing::warn!(%error, %address, method, "hc terminal hibernation request failed"),
                 Err(_) => tracing::warn!(%address, method, "hc terminal hibernation request timed out"),
             }

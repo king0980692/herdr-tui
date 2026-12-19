@@ -83,6 +83,7 @@ impl TerminalState {
             self.hc_last_status = Some(status.clone());
         }
         self.hc_snapshot = Some(snapshot);
+        self.hc_restored_asleep = false;
         self.state = self.hc_agent_state();
         let agent_label = self.effective_agent_label().map(str::to_owned);
         let presentation = self.effective_presentation();
@@ -176,20 +177,26 @@ impl TerminalState {
 
     /// Hibernating, asleep, or waking: the agent keeps its last identity until hc reports again.
     pub(crate) fn hc_asleep(&self) -> bool {
-        self.hc_snapshot.as_ref().is_some_and(|snapshot| {
-            matches!(
-                snapshot
-                    .terminal
-                    .facts
-                    .get("reason")
-                    .and_then(Value::as_str),
-                Some("hibernating" | "hibernated" | "waking")
-            )
-        })
+        let Some(snapshot) = self.hc_snapshot.as_ref() else {
+            return self.hc_restored_asleep;
+        };
+        matches!(
+            snapshot
+                .terminal
+                .facts
+                .get("reason")
+                .and_then(Value::as_str),
+            Some("hibernating" | "hibernated" | "waking")
+        )
     }
 
     pub(crate) fn hc_status(&self) -> Option<&Value> {
-        let snapshot = self.hc_snapshot.as_ref()?;
+        let Some(snapshot) = self.hc_snapshot.as_ref() else {
+            return self
+                .hc_restored_asleep
+                .then_some(self.hc_last_status.as_ref())
+                .flatten();
+        };
         snapshot.terminal_reported_status().or_else(|| {
             self.hc_asleep()
                 .then_some(self.hc_last_status.as_ref())
