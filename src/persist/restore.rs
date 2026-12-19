@@ -488,6 +488,7 @@ fn unavailable_restored_terminal(
             if let Some(name) = &pane.agent_name {
                 terminal.set_agent_name(name.clone());
             }
+            terminal.hc_last_status = pane.hc_last_status.clone();
             return terminal.with_hc_binding(pane.hc_binding.clone());
         }
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
@@ -1680,6 +1681,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             cwd,
                             hc_binding: None,
+                            hc_last_status: None,
                             full_zoom: false,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -1770,6 +1772,7 @@ mod tests {
                             10,
                             super::super::snapshot::PaneSnapshot {
                                 hc_binding: None,
+                                hc_last_status: None,
                                 full_zoom: false,
                                 cwd: cwd.clone(),
                                 label: None,
@@ -1784,6 +1787,7 @@ mod tests {
                             20,
                             super::super::snapshot::PaneSnapshot {
                                 hc_binding: None,
+                                hc_last_status: None,
                                 full_zoom: false,
                                 cwd: cwd.clone(),
                                 label: None,
@@ -1841,6 +1845,7 @@ mod tests {
                 id.parse::<u32>().unwrap(),
                 super::super::snapshot::PaneSnapshot {
                     hc_binding: None,
+                    hc_last_status: None,
                     full_zoom: false,
                     cwd: cwd.clone(),
                     label: None,
@@ -1854,6 +1859,7 @@ mod tests {
         };
         let final_pane = super::super::snapshot::PaneSnapshot {
             hc_binding: None,
+            hc_last_status: None,
             cwd: cwd.clone(),
             full_zoom: false,
             label: Some("planner".into()),
@@ -2017,6 +2023,7 @@ mod tests {
                         super::super::snapshot::PaneSnapshot {
                             cwd,
                             hc_binding: None,
+                            hc_last_status: None,
                             full_zoom: false,
                             label: None,
                             agent_name: None,
@@ -2403,6 +2410,7 @@ mod tests {
             0,
             super::super::snapshot::PaneSnapshot {
                 hc_binding: None,
+                hc_last_status: None,
                 full_zoom: false,
                 cwd: cwd.clone(),
                 label: None,

@@ -56,6 +56,62 @@ async fn hc_border_titles_preserve_original_metadata_and_label_precedence() {
 }
 
 #[tokio::test]
+async fn hc_hibernation_keeps_last_agent_marked_sleeping_until_a_wake_report() {
+    let (client, mut server) = tests::test_client();
+    let (runtime, _, _) = runtime_tests::attach(client, &mut server).await;
+    let base = runtime.hc_snapshot().unwrap();
+    let mut terminal =
+        crate::terminal::TerminalState::new(crate::terminal::TerminalId::alloc(), "/tmp".into());
+    let mut live = base.clone();
+    live.terminal.facts.insert("reported".into(), json!(true));
+    live.terminal.facts.insert(
+        "status".into(),
+        json!({"state":"done","app":"pi","title":"Reviewing"}),
+    );
+    terminal.apply_hc_snapshot(live.clone());
+    assert_eq!(terminal.effective_agent_label(), Some("pi"));
+
+    let mut sleeping = live.clone();
+    sleeping
+        .terminal
+        .facts
+        .insert("reason".into(), json!("hibernated"));
+    sleeping
+        .terminal
+        .facts
+        .insert("status".into(), serde_json::Value::Null);
+    terminal.apply_hc_snapshot(sleeping);
+    assert!(terminal.hc_asleep());
+    assert!(terminal.is_agent_terminal());
+    assert_eq!(terminal.effective_agent_label(), Some("pi"));
+    assert_eq!(terminal.state, crate::detect::AgentState::Idle);
+    assert!(!terminal.hc_unseen_done());
+    let presentation = terminal.effective_presentation();
+    assert_eq!(presentation.display_agent.as_deref(), Some("pi"));
+    assert_eq!(
+        presentation
+            .state_labels
+            .get("sleeping")
+            .map(String::as_str),
+        Some("sleeping")
+    );
+    assert!(!presentation.state_labels.contains_key("idle"));
+
+    let mut woken = live;
+    woken
+        .terminal
+        .facts
+        .insert("status".into(), json!({"state":"working","app":"pi"}));
+    terminal.apply_hc_snapshot(woken);
+    assert!(!terminal.hc_asleep());
+    assert_eq!(terminal.state, crate::detect::AgentState::Working);
+    assert!(!terminal
+        .effective_presentation()
+        .state_labels
+        .contains_key("sleeping"));
+}
+
+#[tokio::test]
 async fn hc_status_events_match_queries_and_notify_only_live_explicit_transitions() {
     use crate::api::schema::{AgentStatus, EventData};
     let (client, mut server) = tests::test_client();

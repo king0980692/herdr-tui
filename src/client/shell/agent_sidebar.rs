@@ -14,6 +14,7 @@ pub(super) struct AgentRow {
     pub(super) pane_id: String,
     pub(super) section: super::agent_sections::AgentSection,
     pub(super) status: crate::api::schema::AgentStatus,
+    pub(super) sleeping: bool,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
 }
@@ -409,11 +410,16 @@ pub(super) fn agent_row(
         .iter()
         .cloned()
         .collect::<HashMap<_, _>>();
+    let sleeping = super::agent_sleeping(agent);
     let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    let state_text = labels
-        .get(status_text(agent.agent_status))
-        .map(String::as_str)
-        .unwrap_or_else(|| sidebar_status_text(agent.agent_status));
+    let state_text = if sleeping {
+        "sleeping"
+    } else {
+        labels
+            .get(status_text(agent.agent_status))
+            .map(String::as_str)
+            .unwrap_or_else(|| sidebar_status_text(agent.agent_status))
+    };
     let canonical_agent = agent
         .agent
         .as_deref()
@@ -452,6 +458,7 @@ pub(super) fn agent_row(
         pane_id: agent.pane_id.clone(),
         section: super::agent_sections::AgentSection::of(agent),
         status: agent.agent_status,
+        sleeping,
         focused: agent.focused,
         rows,
     })
@@ -478,12 +485,17 @@ pub(super) fn render_agent_row(
             .fg(palette.subtext0)
             .add_modifier(Modifier::BOLD)
     };
-    let status_style = Style::default().fg(status_color(row.status, palette));
+    let (icon_text, icon_color) = if row.sleeping {
+        (sleep_icon(), sleep_color(palette))
+    } else {
+        (
+            status_icon(row.status, config.status_indicators),
+            status_color(row.status, palette),
+        )
+    };
+    let status_style = Style::default().fg(icon_color);
     let secondary = Style::default().fg(palette.overlay0);
-    let icon = (
-        status_icon(row.status, config.status_indicators),
-        Style::default().fg(status_color(row.status, palette)),
-    );
+    let icon = (icon_text, Style::default().fg(icon_color));
     let rows = if row.rows.is_empty() {
         vec![vec![crate::ui::ResolvedToken {
             kind: crate::ui::ResolvedTokenKind::StateIcon,

@@ -241,6 +241,18 @@ fn status_color(
     }
 }
 
+fn agent_sleeping(agent: &crate::protocol::ClientShellAgent) -> bool {
+    agent.state_labels.iter().any(|(key, _)| key == "sleeping")
+}
+
+fn sleep_icon() -> &'static str {
+    "☾"
+}
+
+fn sleep_color(palette: &Palette) -> ratatui::style::Color {
+    palette.blue
+}
+
 fn blit_pane_surface(target: &mut FrameData, source: &FrameData, area: Rect) {
     let copy_width = source.width.min(area.width);
     let copy_height = source.height.min(area.height);

@@ -132,6 +132,8 @@ pub struct TerminalState {
     /// Keep even malformed/offline persisted bindings, so autosave cannot erase identity.
     pub hc_binding: Option<serde_json::Value>,
     pub(crate) hc_snapshot: Option<crate::hc::state::RuntimeSnapshot>,
+    /// Last live hc-reported status, kept across hibernation and server restarts.
+    pub(crate) hc_last_status: Option<serde_json::Value>,
     pub(crate) hc_authority: bool,
     /// hc supplies facts for this view, but the view has no authority to terminate it.
     pub(crate) hc_viewer_execution: Option<crate::api::schema::TerminalExecution>,
@@ -177,6 +179,7 @@ impl TerminalState {
             cwd,
             hc_binding: None,
             hc_snapshot: None,
+            hc_last_status: None,
             hc_authority: false,
             hc_viewer_execution: None,
             detected_agent: None,

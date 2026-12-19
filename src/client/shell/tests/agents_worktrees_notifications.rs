@@ -910,6 +910,46 @@ fn agent_sidebar_honors_priority_symbols_tokens_and_stable_hits() {
 }
 
 #[test]
+fn sleeping_agent_shows_sleep_icon_in_agent_sidebar() {
+    let mut projected = snapshot();
+    projected.agents = vec![ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("pi sleeping".into()),
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 10,
+        state_labels: vec![("sleeping".into(), "sleeping".into())],
+        tokens: Vec::new(),
+        focused: true,
+    }];
+    let mut config = Config::default();
+    config.ui.sidebar.agents.rows = vec![vec![
+        crate::config::AgentSidebarToken::StateIcon,
+        crate::config::AgentSidebarToken::StateText,
+        crate::config::AgentSidebarToken::Agent,
+    ]];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+
+    let frame = state.compose(106, 30).expect("agent sidebar frame");
+    let text = frame_rows(&frame).join("\n");
+    assert!(text.contains("☾"), "frame: {text}");
+    assert!(text.contains("sleeping"), "frame: {text}");
+
+    state.sidebar_collapsed = true;
+    let compact = state.compose(106, 30).expect("compact agent sidebar frame");
+    let compact_text = frame_rows(&compact).join("\n");
+    assert!(compact_text.contains("☾"), "frame: {compact_text}");
+}
+
+#[test]
 fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
     let mut projected = snapshot();
     projected.tabs[0].label = "second".into();

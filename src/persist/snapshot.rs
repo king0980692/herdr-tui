@@ -107,6 +107,8 @@ pub struct PaneSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hc_binding: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hc_last_status: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
@@ -395,6 +397,7 @@ fn capture_tab(
             PaneSnapshot {
                 cwd,
                 hc_binding: terminal.and_then(TerminalState::saved_hc_binding),
+                hc_last_status: terminal.and_then(|terminal| terminal.hc_last_status.clone()),
                 label,
                 agent_name,
                 managed_agent_kind,
@@ -717,6 +720,7 @@ mod tests {
             PaneSnapshot {
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 hc_binding: None,
+                hc_last_status: None,
                 full_zoom: false,
                 label: None,
                 agent_name: None,
@@ -731,6 +735,7 @@ mod tests {
             PaneSnapshot {
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 hc_binding: None,
+                hc_last_status: None,
                 full_zoom: false,
                 label: Some("website".into()),
                 agent_name: None,
@@ -955,6 +960,27 @@ mod tests {
         assert_eq!(snapshot.sidebar_width, None);
         assert_eq!(snapshot.sidebar_section_split, None);
         assert!(snapshot.collapsed_space_keys.is_empty());
+    }
+
+    #[test]
+    fn capture_contract_tracks_hc_last_status() {
+        let mut state = state_with_workspaces(&["one"]);
+        let root = state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = state.workspaces[0].terminal_id(root).unwrap().clone();
+        let status = serde_json::json!({"state":"idle","app":"pi"});
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .hc_last_status = Some(status.clone());
+
+        let snapshot = capture_from_state(&state);
+        let pane = snapshot.workspaces[0].tabs[0]
+            .panes
+            .values()
+            .find(|pane| pane.hc_last_status.is_some())
+            .expect("pane with hc last status");
+        assert_eq!(pane.hc_last_status.as_ref(), Some(&status));
     }
 
     #[test]
@@ -1421,6 +1447,7 @@ mod tests {
             PaneSnapshot {
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 hc_binding: None,
+                hc_last_status: None,
                 full_zoom: false,
                 label: None,
                 agent_name: None,
@@ -1437,6 +1464,7 @@ mod tests {
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),
                 hc_binding: None,
+                hc_last_status: None,
                 full_zoom: false,
                 label: None,
                 agent_name: None,

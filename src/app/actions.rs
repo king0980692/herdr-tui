@@ -1465,10 +1465,13 @@ impl AppState {
                     }
                     return Vec::new();
                 };
-                let cwd = self
-                    .terminals
-                    .get(&terminal_id)
-                    .map(|terminal| terminal.cwd.clone());
+                let saved = self.terminals.get(&terminal_id).map(|terminal| {
+                    (
+                        terminal.cwd.clone(),
+                        terminal.hc_last_status.clone(),
+                        terminal.hc_asleep(),
+                    )
+                });
                 let notify = self
                     .terminals
                     .get(&terminal_id)
@@ -1488,12 +1491,14 @@ impl AppState {
                     })
                     .into_iter()
                     .collect();
-                if cwd
-                    != self
-                        .terminals
-                        .get(&terminal_id)
-                        .map(|terminal| terminal.cwd.clone())
-                {
+                let saved_now = self.terminals.get(&terminal_id).map(|terminal| {
+                    (
+                        terminal.cwd.clone(),
+                        terminal.hc_last_status.clone(),
+                        terminal.hc_asleep(),
+                    )
+                });
+                if saved != saved_now {
                     self.mark_session_dirty();
                 }
                 updates

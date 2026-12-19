@@ -23,11 +23,17 @@ pub(super) fn render_collapsed(
             rect.width,
             &format!(
                 "{initial}{}",
-                status_icon(row.agent.status, config.status_indicators)
+                if row.agent.sleeping {
+                    super::sleep_icon()
+                } else {
+                    status_icon(row.agent.status, config.status_indicators)
+                }
             ),
             Style::default()
                 .fg(if row.stale {
                     config.palette.overlay0
+                } else if row.agent.sleeping {
+                    super::sleep_color(&config.palette)
                 } else {
                     status_color(row.agent.status, &config.palette)
                 })

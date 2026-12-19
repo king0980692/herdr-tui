@@ -160,13 +160,22 @@ pub(crate) fn render_collapsed_sidebar(
                 palette.overlay0
             }),
         );
+        let sleeping = super::agent_sleeping(agent);
         put_text(
             buffer,
             rect.x.saturating_add(2),
             rect.y,
             rect.width.saturating_sub(2),
-            status_icon(agent.agent_status, config.status_indicators),
-            Style::default().fg(status_color(agent.agent_status, palette)),
+            if sleeping {
+                super::sleep_icon()
+            } else {
+                status_icon(agent.agent_status, config.status_indicators)
+            },
+            Style::default().fg(if sleeping {
+                super::sleep_color(palette)
+            } else {
+                status_color(agent.agent_status, palette)
+            }),
         );
         hits.agents.push((rect, pane_id));
     }

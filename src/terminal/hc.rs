@@ -79,6 +79,9 @@ impl TerminalState {
                 "hc terminal attachment is unavailable; program was not restarted".into()
             }))
         };
+        if let Some(status) = snapshot.reported_status() {
+            self.hc_last_status = Some(status.clone());
+        }
         self.hc_snapshot = Some(snapshot);
         self.state = self.hc_agent_state();
         let agent_label = self.effective_agent_label().map(str::to_owned);
@@ -162,15 +165,36 @@ impl TerminalState {
     /// hc says done and its turn is past `herdr.seen` (a core reporting no
     /// turn: done as it says).
     pub(crate) fn hc_unseen_done(&self) -> bool {
-        self.hc_status()
-            .and_then(|status| status.get("state"))
-            .and_then(Value::as_str)
-            == Some("done")
+        !self.hc_asleep()
+            && self
+                .hc_status()
+                .and_then(|status| status.get("state"))
+                .and_then(Value::as_str)
+                == Some("done")
             && self.hc_turns().is_none_or(|(turn, seen)| turn > seen)
     }
 
+    /// Hibernating, asleep, or waking: the agent keeps its last identity until hc reports again.
+    pub(crate) fn hc_asleep(&self) -> bool {
+        self.hc_snapshot.as_ref().is_some_and(|snapshot| {
+            matches!(
+                snapshot
+                    .terminal
+                    .facts
+                    .get("reason")
+                    .and_then(Value::as_str),
+                Some("hibernating" | "hibernated" | "waking")
+            )
+        })
+    }
+
     pub(crate) fn hc_status(&self) -> Option<&Value> {
-        self.hc_snapshot.as_ref()?.reported_status()
+        let snapshot = self.hc_snapshot.as_ref()?;
+        snapshot.reported_status().or_else(|| {
+            self.hc_asleep()
+                .then_some(self.hc_last_status.as_ref())
+                .flatten()
+        })
     }
 
     pub(crate) fn hc_agent_state(&self) -> AgentState {
@@ -189,7 +213,9 @@ impl TerminalState {
     pub(super) fn hc_presentation(&self) -> EffectivePresentation {
         let status = self.hc_status();
         let mut state_labels = std::collections::HashMap::new();
-        if let Some(raw) = status
+        if self.hc_asleep() {
+            state_labels.insert("sleeping".into(), "sleeping".into());
+        } else if let Some(raw) = status
             .and_then(|status| status.get("state"))
             .and_then(Value::as_str)
         {

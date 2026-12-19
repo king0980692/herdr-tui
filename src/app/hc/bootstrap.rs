@@ -26,6 +26,7 @@ fn pane_snapshot(program: &Program) -> PaneSnapshot {
     PaneSnapshot {
         cwd: program.cwd.clone(),
         hc_binding: Some(program.binding.clone()),
+        hc_last_status: None,
         label: None,
         agent_name: None,
         managed_agent_kind: None,
