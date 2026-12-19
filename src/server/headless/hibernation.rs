@@ -54,6 +54,7 @@ fn hibernate_after(s: &RuntimeSnapshot, pi_minutes: u32, claude_minutes: u32) ->
         .get("keep")
         .and_then(|value| value.as_bool())
         != Some(true)
+        || !crate::hc::agent_session::runs_plain_shell(&s.terminal.facts)
     {
         return None;
     }
@@ -279,13 +280,54 @@ mod tests {
                 address: "t1".into(),
             },
             terminal: serde_json::from_value(serde_json::json!({
-                "address": "t1", "keep": true, "reported": true, "status": status
+                "address": "t1", "keep": true, "reported": true, "status": status,
+                "argv": ["/usr/bin/env", "-u", "TMUX", "--",
+                    "/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"]
             }))
             .unwrap(),
             connected: true,
             attached: true,
             parked: false,
             error: None,
+        }
+    }
+
+    #[test]
+    fn only_plain_shell_panes_hibernate() {
+        let with_argv = |argv: serde_json::Value| {
+            let mut s = snapshot(serde_json::json!({"app": "pi", "state": "idle"}));
+            s.terminal.facts.insert("argv".into(), argv);
+            hibernate_after(&s, 30, 45)
+        };
+        for argv in [
+            serde_json::json!(["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\""]),
+            serde_json::json!(["/bin/bash"]),
+            serde_json::json!(["/usr/bin/env", "--", "/bin/zsh", "-l"]),
+        ] {
+            assert_eq!(with_argv(argv.clone()), Some(30), "{argv}");
+        }
+        // hc resumes only the agent's own command: a wrapper's environment or
+        // sandbox would be lost, so those terminals stay awake.
+        for argv in [
+            serde_json::json!(["/bin/sh", "/home/u/psv-runs/r/gx10-run.sh"]),
+            serde_json::json!([
+                "unshare",
+                "-Ur",
+                "-m",
+                "/bin/sh",
+                "/home/u/psv-runs/r/run.sh"
+            ]),
+            serde_json::json!([
+                "/bin/sh",
+                "-c",
+                "exec \"${SHELL:-/bin/sh}\" -c \"$1\"",
+                "hc-command",
+                "pi"
+            ]),
+            serde_json::json!(["pi"]),
+            serde_json::json!(null),
+        ] {
+            assert_eq!(with_argv(argv.clone()), None, "{argv}");
         }
     }
 

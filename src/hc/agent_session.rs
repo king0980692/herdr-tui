@@ -87,17 +87,49 @@ pub(crate) fn records_session(facts: &Map<String, Value>) -> bool {
 /// Whether the terminal's own program is `agent` itself (not a shell it was
 /// started from): its command, past any `env … --` wrapper, names it.
 pub(crate) fn runs_as_program(facts: &Map<String, Value>, agent: &str) -> bool {
-    let Some(argv) = facts.get("argv").and_then(Value::as_array) else {
-        return false;
-    };
-    let command = match argv.iter().rposition(|arg| arg == "--") {
-        Some(at) => argv.get(at + 1),
-        None => argv.first(),
-    };
-    command
+    command(facts)
+        .and_then(|command| command.first())
         .and_then(Value::as_str)
         .and_then(|command| command.rsplit('/').next())
         .is_some_and(|name| name == agent)
+}
+
+/// Whether the terminal's own program is a plain interactive shell, as Herdr
+/// starts panes: anything that shell runs, hc can resume in a fresh shell. A
+/// wrapper script or sandbox around the agent cannot be rebuilt that way.
+pub(crate) fn runs_plain_shell(facts: &Map<String, Value>) -> bool {
+    const SHELLS: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "nu", "elvish", "xonsh",
+    ];
+    const FLAGS: &[&str] = &["-l", "-i", "-li", "-il", "--login"];
+    let Some(command) = command(facts) else {
+        return false;
+    };
+    let words: Option<Vec<&str>> = command.iter().map(Value::as_str).collect();
+    match words.as_deref() {
+        // Herdr's default shell: `/bin/sh -c 'exec "${SHELL:-/bin/sh}" [-l]'`.
+        Some(["/bin/sh", "-c", script]) => script
+            .strip_prefix("exec \"${SHELL:-/bin/sh}\"")
+            .is_some_and(|rest| matches!(rest, "" | " -l")),
+        Some([shell, flags @ ..]) => {
+            flags.len() <= 1
+                && flags.iter().all(|flag| FLAGS.contains(flag))
+                && shell
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| SHELLS.contains(&name))
+        }
+        _ => false,
+    }
+}
+
+/// The terminal's command past any `env … --` wrapper.
+fn command(facts: &Map<String, Value>) -> Option<&[Value]> {
+    let argv = facts.get("argv").and_then(Value::as_array)?;
+    Some(match argv.iter().rposition(|arg| arg == "--") {
+        Some(at) => &argv[at + 1..],
+        None => argv,
+    })
 }
 
 /// Whether the terminal's own program is the one in front.
