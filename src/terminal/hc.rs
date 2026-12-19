@@ -79,7 +79,7 @@ impl TerminalState {
                 "hc terminal attachment is unavailable; program was not restarted".into()
             }))
         };
-        if let Some(status) = snapshot.reported_status() {
+        if let Some(status) = snapshot.terminal_reported_status() {
             self.hc_last_status = Some(status.clone());
         }
         self.hc_snapshot = Some(snapshot);
@@ -190,7 +190,7 @@ impl TerminalState {
 
     pub(crate) fn hc_status(&self) -> Option<&Value> {
         let snapshot = self.hc_snapshot.as_ref()?;
-        snapshot.reported_status().or_else(|| {
+        snapshot.terminal_reported_status().or_else(|| {
             self.hc_asleep()
                 .then_some(self.hc_last_status.as_ref())
                 .flatten()

@@ -163,7 +163,8 @@ async fn hc_parked_viewer_detaches_keeps_events_and_unparks_on_new_stream() {
         kind: DATA,
         payload: Bytes::from(
             json!({"method":"event","params":{
-                "seq":8,"type":"title","terminal":"t1","data":{"title":"parked-event"}
+                "seq":8,"type":"status","terminal":"t1",
+                "data":{"status":{"app":"pi","state":"done"},"reported":true,"records":{}}
             }})
             .to_string()
                 + "\n",
@@ -171,14 +172,25 @@ async fn hc_parked_viewer_detaches_keeps_events_and_unparks_on_new_stream() {
     };
     server.write_all(&event.encode().unwrap()).await.unwrap();
     timeout(Duration::from_secs(2), async {
-        while updates.borrow_and_update().terminal.facts.get("title")
-            != Some(&json!("parked-event"))
+        while updates
+            .borrow_and_update()
+            .terminal_reported_status()
+            .is_none()
         {
             updates.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
+    {
+        let parked = updates.borrow();
+        assert!(!parked.attached);
+        assert_eq!(
+            parked.terminal_reported_status(),
+            Some(&json!({"app":"pi","state":"done"}))
+        );
+        assert!(parked.reported_status().is_none());
+    }
 
     runtime.unpark_hc_viewer();
     let request = timeout(Duration::from_secs(2), async {
@@ -211,6 +223,10 @@ async fn hc_parked_viewer_detaches_keeps_events_and_unparks_on_new_stream() {
     })
     .await
     .unwrap();
+    assert_eq!(
+        updates.borrow().reported_status(),
+        Some(&json!({"app":"pi","state":"done"}))
+    );
     let paint = Frame {
         channel: 4,
         kind: DATA,

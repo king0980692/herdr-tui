@@ -112,6 +112,118 @@ async fn hc_hibernation_keeps_last_agent_marked_sleeping_until_a_wake_report() {
 }
 
 #[tokio::test]
+async fn hc_parked_pane_uses_source_status_facts_until_unparked() {
+    use crate::api::schema::{AgentStatus, EventData};
+    let (client, mut server) = tests::test_client();
+    let (runtime, _, _) = runtime_tests::attach(client, &mut server).await;
+    let mut app = app_tests::app(TerminalFactory::Unavailable("test source".into()));
+    app_tests::restore_into(
+        &mut app,
+        &app_tests::saved(json!({"core_id":"core-test","address":"t1"})),
+    );
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    let id = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+    let base = runtime.hc_snapshot().unwrap();
+    app.state
+        .terminals
+        .get_mut(&id)
+        .unwrap()
+        .apply_hc_snapshot(base.clone());
+    app.terminal_runtimes.insert(id.clone(), runtime);
+    let token = app.terminal_runtimes.hc_token(&id).unwrap();
+    let public = app.public_pane_id(0, pane).unwrap();
+    let pane_agent = |app: &mut crate::app::App| -> (Option<String>, AgentStatus) {
+        let response: Value = serde_json::from_str(
+            &app.handle_api_request(
+                serde_json::from_value(
+                    json!({"id":"pane","method":"pane.get","params":{"pane_id":public}}),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        (
+            response["result"]["pane"]["agent"]
+                .as_str()
+                .map(str::to_owned),
+            serde_json::from_value(response["result"]["pane"]["agent_status"].clone()).unwrap(),
+        )
+    };
+
+    let mut parked = base.clone();
+    parked.attached = false;
+    parked.parked = true;
+    parked.terminal.facts.insert("reported".into(), json!(true));
+    parked
+        .terminal
+        .facts
+        .insert("status".into(), json!({"state":"idle","app":"claude-code"}));
+    let (changed, updates) = app.apply_hc_update(id.clone(), token.clone(), parked);
+    assert!(changed);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        pane_agent(&mut app),
+        (Some("claude-code".into()), AgentStatus::Idle)
+    );
+    let event_status = app
+        .event_hub
+        .events_after(0)
+        .into_iter()
+        .rev()
+        .find_map(|(_, event)| match event.data {
+            EventData::PaneAgentStatusChanged { agent_status, .. } => Some(agent_status),
+            _ => None,
+        });
+    assert_eq!(event_status, Some(AgentStatus::Idle));
+
+    // Unparked without hc status returns to the normal attached path.
+    let mut unparked = base.clone();
+    unparked.attached = true;
+    unparked.parked = false;
+    let (changed, updates) = app.apply_hc_update(id.clone(), token.clone(), unparked);
+    assert!(changed);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(pane_agent(&mut app), (None, AgentStatus::Unknown));
+
+    // Attached hc status is still used normally.
+    let mut attached = base.clone();
+    attached.attached = true;
+    attached.parked = false;
+    attached
+        .terminal
+        .facts
+        .insert("reported".into(), json!(true));
+    attached
+        .terminal
+        .facts
+        .insert("status".into(), json!({"state":"working","app":"pi"}));
+    let (changed, updates) = app.apply_hc_update(id.clone(), token.clone(), attached);
+    assert!(changed);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(
+        pane_agent(&mut app),
+        (Some("pi".into()), AgentStatus::Working)
+    );
+
+    // A parked terminal without hc-reported status stays unknown.
+    let mut parked_unknown = base;
+    parked_unknown.attached = false;
+    parked_unknown.parked = true;
+    parked_unknown
+        .terminal
+        .facts
+        .insert("reported".into(), json!(false));
+    parked_unknown
+        .terminal
+        .facts
+        .insert("status".into(), json!({"state":"idle","app":"claude-code"}));
+    app.apply_hc_update(id, token, parked_unknown);
+    assert_eq!(pane_agent(&mut app), (None, AgentStatus::Unknown));
+    app.state.assert_invariants_for_test();
+}
+
+#[tokio::test]
 async fn hc_status_events_match_queries_and_notify_only_live_explicit_transitions() {
     use crate::api::schema::{AgentStatus, EventData};
     let (client, mut server) = tests::test_client();

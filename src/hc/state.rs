@@ -78,8 +78,17 @@ impl RuntimeSnapshot {
     }
 
     pub fn reported_status(&self) -> Option<&Value> {
+        if !self.attached {
+            return None;
+        }
+        self.terminal_reported_status()
+    }
+
+    /// hc reports terminal status facts even while a shared viewer is parked
+    /// without a screen stream.
+    pub(crate) fn terminal_reported_status(&self) -> Option<&Value> {
         if !self.connected
-            || !self.attached
+            || !(self.attached || self.parked)
             || self.terminal.facts.get("reported") != Some(&Value::Bool(true))
         {
             return None;
