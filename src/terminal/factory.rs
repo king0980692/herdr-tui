@@ -343,7 +343,7 @@ impl TerminalFactory {
                         || identity["terminal_address"] != address
                         || record["pid"].as_u64() != Some(pid)
                         || record["turn"].as_u64() != Some(turn)
-                        || record["status"]["app"] != "pi"
+                        || !crate::hc::state::hibernating_app(&record["status"]["app"])
                     {
                         return Ok(());
                     }

@@ -430,6 +430,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Allow launching herdr from inside a herdr-managed pane.
 # allow_nested = false
 # pi_hibernate_after_minutes = 0  # opt in with 30; requires an hc with hibernation support
+# claude_hibernate_after_minutes = 0  # opt in with 30; needs the Claude integration (herdr integration install claude)
 # Save recent pane screen history across full server restarts.
 pane_history = false
 # While prefix mode is active, temporarily switch the host input source to

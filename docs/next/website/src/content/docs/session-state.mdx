@@ -23,23 +23,25 @@ A kept terminal restarts its program instead of leaving a shell when the program
 
 These guarantees concern Herdr's actions, not source-machine durability. Stopping hc ends its current programs; a saved record is not a live parked program.
 
-## Pi hibernation
+## Agent hibernation
 
 Set `pi_hibernate_after_minutes = 30` under `[experimental]` to release memory
-from kept Pi terminals after 30 minutes out of focus and idle. The default
-`0` disables automatic hibernation. The owning hc must advertise both
-`terminal.hibernate` and `terminal.wake`, and Pi must have sent an OSC 7577
-resume report. Use `hc keep <terminal>` to mark a terminal for recovery.
-Working and blocked agents remain running. Submit or save any draft input
-before leaving a pane that can hibernate.
+from kept Pi terminals after 30 minutes out of focus and idle. Set
+`claude_hibernate_after_minutes = 30` to do the same for Claude Code. The
+default `0` disables each. The owning hc must advertise both
+`terminal.hibernate` and `terminal.wake`, and the agent must have sent an
+OSC 7577 resume report: Pi does this itself, and Claude Code does it through
+Herdr's Claude integration (`herdr integration install claude`) once its
+session has a transcript. Use `hc keep <terminal>` to mark a terminal for
+recovery. Working and blocked agents remain running. Submit or save any draft
+input before leaving a pane that can hibernate. Hibernation ends the agent's
+process, so background shells or subagents a Claude session started also end.
 
-A sleeping pane stays in the layout and keeps its agent row in the sidebar with a `☾` sleep marker. Focus it to resume the same Pi session.
+A sleeping pane stays in the layout and keeps its agent row in the sidebar with a `☾` sleep marker. Focus it to resume the same session.
 Turning off hibernation still allows existing sleeping panes to wake. Remote
 shared presentation sessions detach the hc viewer for panes no attached client
 is showing, so background presentations do not hold a viewer or block sleep;
-a visible pane keeps its viewer attached and stays awake while shown. A parked
-pane keeps its agent identity and status from hc terminal facts until its
-screen stream reattaches.
+a visible pane keeps its viewer attached and stays awake while shown.
 
 ## Live persistence
 

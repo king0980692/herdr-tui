@@ -1,4 +1,4 @@
-//! Server-owned idle policy for kept Pi terminals. hc owns process lifecycle.
+//! Server-owned idle policy for kept Pi and Claude Code terminals. hc owns process lifecycle.
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
@@ -44,15 +44,29 @@ impl IdleCandidate {
     }
 }
 
-fn eligible(s: &RuntimeSnapshot) -> bool {
-    s.terminal
+/// Minutes out of focus before this kept, idle terminal may hibernate, per
+/// agent setting; `None` when its agent cannot or should not hibernate.
+fn hibernate_after(s: &RuntimeSnapshot, pi_minutes: u32, claude_minutes: u32) -> Option<u32> {
+    if s.terminal
         .facts
         .get("keep")
         .and_then(|value| value.as_bool())
-        == Some(true)
-        && s.reported_status().is_some_and(|status| {
-            status["app"] == "pi" && matches!(status["state"].as_str(), Some("idle" | "done"))
-        })
+        != Some(true)
+    {
+        return None;
+    }
+    let status = s.reported_status()?;
+    if !matches!(status["state"].as_str(), Some("idle" | "done"))
+        || !crate::hc::state::hibernating_app(&status["app"])
+    {
+        return None;
+    }
+    let minutes = match status["app"].as_str() {
+        Some("pi") => pi_minutes,
+        Some("claude-code") => claude_minutes,
+        _ => 0,
+    };
+    (minutes > 0).then_some(minutes)
 }
 
 impl HeadlessServer {
@@ -158,26 +172,32 @@ impl HeadlessServer {
             }
         }
 
-        let minutes = self.app.pi_hibernate_after_minutes;
-        if minutes == 0 {
+        let (pi_minutes, claude_minutes) = (
+            self.app.pi_hibernate_after_minutes,
+            self.app.claude_hibernate_after_minutes,
+        );
+        if pi_minutes == 0 && claude_minutes == 0 {
             self.hibernation.idle_since.clear();
             return;
         }
         let idle = |id: &TerminalId| {
             let terminal = terminals.get(id)?;
             let snapshot = terminal.hc_snapshot.as_ref()?;
-            (!focused.contains(id)
-                && !reads.contains(id)
-                && terminal.hc_viewer_execution.is_none()
-                && eligible(snapshot))
-            .then_some(snapshot)
+            if focused.contains(id) || reads.contains(id) || terminal.hc_viewer_execution.is_some()
+            {
+                return None;
+            }
+            let minutes = hibernate_after(snapshot, pi_minutes, claude_minutes)?;
+            Some((snapshot, minutes))
         };
         self.hibernation
             .idle_since
             .retain(|id, _| idle(id).is_some());
-        let timeout = Duration::from_secs(u64::from(minutes) * 60);
         for id in terminals.keys() {
-            let Some(snapshot) = idle(id) else { continue };
+            let Some((snapshot, minutes)) = idle(id) else {
+                continue;
+            };
+            let timeout = Duration::from_secs(u64::from(minutes) * 60);
             let number = |key| {
                 snapshot
                     .terminal
@@ -223,36 +243,59 @@ mod tests {
         assert!(!clock.due(now + 3 * timeout, Some(8), Some(2), timeout));
     }
 
-    #[test]
-    fn only_connected_kept_idle_pi_is_eligible() {
-        let mut snapshot = RuntimeSnapshot {
+    fn snapshot(status: serde_json::Value) -> RuntimeSnapshot {
+        RuntimeSnapshot {
             binding: crate::hc::state::TerminalBinding {
                 core_id: "core".into(),
                 address: "t1".into(),
             },
             terminal: serde_json::from_value(serde_json::json!({
-                "address": "t1", "keep": true, "reported": true,
-                "status": {"app": "pi", "state": "idle"}
+                "address": "t1", "keep": true, "reported": true, "status": status
             }))
             .unwrap(),
             connected: true,
             attached: true,
             parked: false,
             error: None,
-        };
-        assert!(eligible(&snapshot));
-        for (agent, state) in [("pi", "working"), ("pi", "blocked"), ("claude", "idle")] {
-            snapshot.terminal.facts.insert(
-                "status".into(),
-                serde_json::json!({"app": agent, "state": state}),
-            );
-            assert!(!eligible(&snapshot));
         }
-        snapshot.terminal.facts.insert(
-            "status".into(),
-            serde_json::json!({"app": "pi", "state": "done"}),
-        );
-        snapshot.connected = false;
-        assert!(!eligible(&snapshot));
+    }
+
+    #[test]
+    fn only_connected_kept_idle_pi_and_claude_are_eligible() {
+        for (app, minutes) in [("pi", 30), ("claude-code", 45)] {
+            for state in ["idle", "done"] {
+                let mut s = snapshot(serde_json::json!({"app": app, "state": state}));
+                assert_eq!(hibernate_after(&s, 30, 45), Some(minutes), "{app} {state}");
+                s.connected = false;
+                assert_eq!(hibernate_after(&s, 30, 45), None, "{app} disconnected");
+            }
+        }
+        for (app, state) in [
+            ("pi", "working"),
+            ("pi", "blocked"),
+            ("claude-code", "working"),
+            ("claude-code", "blocked"),
+            ("claude", "idle"),
+            ("codex", "idle"),
+        ] {
+            let s = snapshot(serde_json::json!({"app": app, "state": state}));
+            assert_eq!(hibernate_after(&s, 30, 45), None, "{app} {state}");
+        }
+        let mut unkept = snapshot(serde_json::json!({"app": "claude-code", "state": "idle"}));
+        unkept
+            .terminal
+            .facts
+            .insert("keep".into(), serde_json::json!(false));
+        assert_eq!(hibernate_after(&unkept, 30, 45), None);
+    }
+
+    #[test]
+    fn each_agent_follows_its_own_setting() {
+        let pi = snapshot(serde_json::json!({"app": "pi", "state": "idle"}));
+        let claude = snapshot(serde_json::json!({"app": "claude-code", "state": "idle"}));
+        assert_eq!(hibernate_after(&pi, 30, 0), Some(30));
+        assert_eq!(hibernate_after(&claude, 30, 0), None);
+        assert_eq!(hibernate_after(&pi, 0, 30), None);
+        assert_eq!(hibernate_after(&claude, 0, 30), Some(30));
     }
 }

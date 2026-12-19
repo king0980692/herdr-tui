@@ -61,6 +61,12 @@ pub struct RuntimeSnapshot {
     pub error: Option<String>,
 }
 
+/// Agents whose kept terminals Herdr may hibernate: each reports an OSC 7577
+/// resume record (Pi natively, Claude Code through Herdr's integration hook).
+pub(crate) fn hibernating_app(app: &Value) -> bool {
+    matches!(app.as_str(), Some("pi" | "claude-code"))
+}
+
 impl RuntimeSnapshot {
     /// A program exit is distinct from core shutdown, transport loss, and agent status.
     /// It is final whether or not the terminal is kept: a kept terminal's loss
