@@ -57,7 +57,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock = {
     lockFile = ../Cargo.lock;
-    outputHashes."herdr-sidebar-0.16.5" = "sha256-BYfseRwymR0hwCezEoAhvDSzLXHBc7f1Hxnbyr9+EKE=";
+    outputHashes."herdr-sidebar-0.16.5" = "sha256-KCq+FMexGsAWFIxoke/JemczcxTCNfU+4rkoU3g6oTg=";
   };
 
   nativeBuildInputs = [
