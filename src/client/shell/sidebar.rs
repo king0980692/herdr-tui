@@ -332,8 +332,13 @@ pub(crate) fn render_sidebar(
             buffer,
             rect,
             status,
-            workspace_sleeping(snapshot, workspace, status),
-            config.status_indicators,
+            workspace_icon(
+                snapshot,
+                workspace,
+                status,
+                config.status_indicators,
+                palette,
+            ),
             entry,
             rows,
             workspace.focused,
@@ -691,6 +696,24 @@ pub(in crate::client::shell) fn workspace_sleeping(
     agents.peek().is_some() && agents.all(super::agent_sleeping)
 }
 
+/// The state icon a workspace row shows, and its color.
+pub(in crate::client::shell) fn workspace_icon(
+    snapshot: &ClientShellSnapshot,
+    workspace: &ClientShellWorkspace,
+    status: crate::api::schema::AgentStatus,
+    indicators: crate::config::StatusIndicatorStyle,
+    palette: &Palette,
+) -> (&'static str, ratatui::style::Color) {
+    if workspace_sleeping(snapshot, workspace, status) {
+        (super::sleep_icon(), super::sleep_color(palette))
+    } else {
+        (
+            status_icon(status, indicators),
+            status_color(status, palette),
+        )
+    }
+}
+
 pub(in crate::client::shell) fn workspace_rows(
     workspace: &ClientShellWorkspace,
     status: crate::api::schema::AgentStatus,
@@ -731,8 +754,7 @@ pub(in crate::client::shell) fn render_workspace_rows(
     buffer: &mut Buffer,
     area: Rect,
     status: crate::api::schema::AgentStatus,
-    sleeping: bool,
-    indicators: crate::config::StatusIndicatorStyle,
+    icon: (&'static str, ratatui::style::Color),
     entry: &WorkspaceEntry,
     rows: Vec<Vec<crate::ui::ResolvedToken>>,
     focused: bool,
@@ -789,17 +811,9 @@ pub(in crate::client::shell) fn render_workspace_rows(
         } else {
             palette.overlay0
         });
-        let (icon, icon_color) = if sleeping {
-            (super::sleep_icon(), super::sleep_color(palette))
-        } else {
-            (
-                status_icon(status, indicators),
-                status_color(status, palette),
-            )
-        };
         let spans = crate::ui::resolved_token_spans(
             row,
-            (icon, Style::default().fg(icon_color)),
+            (icon.0, Style::default().fg(icon.1)),
             Style::default().fg(status_color(status, palette)),
             workspace_style,
             secondary_style,
