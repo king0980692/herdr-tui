@@ -55,7 +55,9 @@ fn hibernate_after(s: &RuntimeSnapshot, pi_minutes: u32, claude_minutes: u32) ->
     {
         return None;
     }
-    let status = s.reported_status()?;
+    // Hidden panes of a shared presentation park their viewer; hc still reports
+    // their status, and a parked pane is exactly the one that should sleep.
+    let status = s.terminal_reported_status()?;
     if !matches!(status["state"].as_str(), Some("idle" | "done"))
         || !crate::hc::state::hibernating_app(&status["app"])
     {
@@ -281,6 +283,19 @@ mod tests {
             let s = snapshot(serde_json::json!({"app": app, "state": state}));
             assert_eq!(hibernate_after(&s, 30, 45), None, "{app} {state}");
         }
+        let mut parked = snapshot(serde_json::json!({"app": "pi", "state": "done"}));
+        (parked.attached, parked.parked) = (false, true);
+        assert_eq!(
+            hibernate_after(&parked, 30, 45),
+            Some(30),
+            "parked hidden pane"
+        );
+        parked.parked = false;
+        assert_eq!(
+            hibernate_after(&parked, 30, 45),
+            None,
+            "detached without a parked viewer"
+        );
         let mut unkept = snapshot(serde_json::json!({"app": "claude-code", "state": "idle"}));
         unkept
             .terminal
