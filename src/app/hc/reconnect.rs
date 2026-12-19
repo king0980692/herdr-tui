@@ -115,7 +115,7 @@ impl App {
             Ok((generation, _, _)) => generation,
             Err(error) => {
                 if let Some(terminal) = self.state.terminals.get_mut(&id) {
-                    terminal.restore_error = Some(error.to_string());
+                    terminal.note_hc_attach_error(error.to_string());
                 }
                 return;
             }
@@ -405,9 +405,7 @@ impl App {
                         continue;
                     }
                     if let Some(terminal) = self.state.terminals.get_mut(&recovered.id) {
-                        let error = error.to_string();
-                        changed |= terminal.restore_error.as_ref() != Some(&error);
-                        terminal.restore_error = Some(error);
+                        changed |= terminal.note_hc_attach_error(error.to_string());
                     }
                     if let Some(pending) = self.hc_recovery.pending.get_mut(&recovered.id) {
                         pending.task = None;

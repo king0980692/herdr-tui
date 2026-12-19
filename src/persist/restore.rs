@@ -479,11 +479,8 @@ fn unavailable_restored_terminal(
     reason: String,
 ) -> TerminalState {
     warn!(cwd = %cwd.display(), reason = %reason, "preserving unavailable restored pane");
-    // Sessions saved before the sleep fact was persisted still learn it from
-    // hc's attach rejection for a hibernated terminal.
-    let rejected_asleep = reason.contains(" is hibernated\"");
     let mut terminal = TerminalState::new(TerminalId::alloc(), cwd);
-    terminal.restore_error = Some(reason);
+    terminal.restore_error = Some(reason.clone());
     if let Some(pane) = pane {
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
@@ -492,8 +489,10 @@ fn unavailable_restored_terminal(
                 terminal.set_agent_name(name.clone());
             }
             terminal.hc_last_status = pane.hc_last_status.clone();
-            terminal.hc_restored_asleep = pane.hc_asleep || rejected_asleep;
+            terminal.hc_restored_asleep = pane.hc_asleep;
             let mut terminal = terminal.with_hc_binding(pane.hc_binding.clone());
+            // Sessions saved before the sleep fact was persisted learn it here.
+            terminal.note_hc_attach_error(reason);
             if terminal.hc_restored_asleep {
                 terminal.state = terminal.hc_agent_state();
             }
@@ -1881,6 +1880,22 @@ mod tests {
             r#"hc RPC rejected: {"code":-32000,"message":"t26p is hibernated"}"#.into(),
         );
         assert!(rejected.hc_asleep());
+
+        let mut pending = unavailable_restored_terminal(
+            Some(&pane(false)),
+            "/tmp".into(),
+            "hc attachment pending".into(),
+        );
+        assert!(!pending.hc_asleep());
+        assert!(pending.note_hc_attach_error(
+            r#"hc RPC rejected: {"code":-32000,"message":"t26v is hibernated"}"#.into()
+        ));
+        assert!(pending.hc_asleep());
+        assert_eq!(pending.state, crate::detect::AgentState::Idle);
+        assert!(pending
+            .effective_presentation()
+            .state_labels
+            .contains_key("sleeping"));
 
         let awake = restore(false);
         assert!(!awake.hc_asleep());

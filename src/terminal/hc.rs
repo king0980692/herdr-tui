@@ -176,6 +176,20 @@ impl TerminalState {
     }
 
     /// Hibernating, asleep, or waking: the agent keeps its last identity until hc reports again.
+    /// Records a failed hc attach. hc refuses to attach to a hibernated
+    /// program, so that rejection also tells a restarted server it is asleep.
+    pub(crate) fn note_hc_attach_error(&mut self, error: String) -> bool {
+        let asleep = self.hc_snapshot.is_none() && error.contains(" is hibernated\"");
+        let changed =
+            self.restore_error.as_ref() != Some(&error) || (asleep && !self.hc_restored_asleep);
+        self.restore_error = Some(error);
+        if asleep {
+            self.hc_restored_asleep = true;
+            self.state = self.hc_agent_state();
+        }
+        changed
+    }
+
     pub(crate) fn hc_asleep(&self) -> bool {
         let Some(snapshot) = self.hc_snapshot.as_ref() else {
             return self.hc_restored_asleep;
