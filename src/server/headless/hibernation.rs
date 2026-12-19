@@ -13,6 +13,8 @@ pub(super) struct Hibernation {
     next_check: Option<Instant>,
     idle_since: HashMap<TerminalId, IdleCandidate>,
     next_wake_attempt: HashMap<TerminalId, Instant>,
+    /// Rate limit for idle-timer diagnostics: at most one line per terminal a minute.
+    logged: HashMap<TerminalId, Instant>,
 }
 
 struct IdleCandidate {
@@ -192,9 +194,24 @@ impl HeadlessServer {
             let minutes = hibernate_after(snapshot, pi_minutes, claude_minutes)?;
             Some((snapshot, minutes))
         };
-        self.hibernation
-            .idle_since
-            .retain(|id, _| idle(id).is_some());
+        let logged = &mut self.hibernation.logged;
+        let mut log = |id: &TerminalId, message: &str, minutes: Option<u32>| {
+            if logged
+                .get(id)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
+            {
+                return;
+            }
+            logged.insert(id.clone(), now);
+            tracing::info!(terminal = %id, minutes, "{message}");
+        };
+        self.hibernation.idle_since.retain(|id, _| {
+            let keep = idle(id).is_some();
+            if !keep {
+                log(id, "hibernation idle timer cleared", None);
+            }
+            keep
+        });
         for id in terminals.keys() {
             let Some((snapshot, minutes)) = idle(id) else {
                 continue;
@@ -208,6 +225,9 @@ impl HeadlessServer {
                     .and_then(|value| value.as_u64())
             };
             let (pid, turn) = (number("pid"), number("turn"));
+            if !self.hibernation.idle_since.contains_key(id) {
+                log(id, "hibernation idle timer started", Some(minutes));
+            }
             let candidate =
                 self.hibernation
                     .idle_since
@@ -219,8 +239,15 @@ impl HeadlessServer {
                     });
             if let (Some(pid), Some(turn)) = (pid, turn) {
                 if candidate.due(now, Some(pid), Some(turn), timeout) {
+                    tracing::info!(terminal = %id, address = %snapshot.binding.address, "hibernation requested");
                     factory.set_hc_hibernation(&snapshot.binding, Some((pid, turn)), false);
                 }
+            } else {
+                log(
+                    id,
+                    "hibernation idle timer lacks pid or turn",
+                    Some(minutes),
+                );
             }
         }
     }
