@@ -136,6 +136,7 @@ impl HeadlessServer {
         self.hibernation
             .next_wake_attempt
             .retain(|id, _| focused.contains(id));
+        let mut waking = Vec::new();
         for id in &focused {
             let Some(terminal) = terminals
                 .get(id)
@@ -168,6 +169,9 @@ impl HeadlessServer {
                 }
             };
             let probe = !snapshot.is_some_and(|snapshot| snapshot.connected);
+            if probe {
+                waking.push(id.clone());
+            }
             let next = self
                 .hibernation
                 .next_wake_attempt
@@ -178,6 +182,12 @@ impl HeadlessServer {
                 factory.set_hc_hibernation(&binding, None, probe);
             }
         }
+        // The woken program reports within seconds; reattach right after it.
+        for id in waking {
+            self.app.hurry_hc_recovery(&id, Duration::from_secs(2));
+        }
+        let terminals = &self.app.state.terminals;
+        let factory = &self.app.terminal_factory;
 
         let (pi_minutes, claude_minutes) = (
             self.app.pi_hibernate_after_minutes,

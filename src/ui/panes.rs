@@ -505,6 +505,17 @@ fn compute_pane_infos(
     )
 }
 
+const WAKING: &str = "is asleep · focus this pane to wake it (a few seconds)";
+
+fn sleeping_agent(terminal: &crate::terminal::TerminalState) -> &str {
+    match terminal.effective_agent_label() {
+        Some("claude-code") => "Claude",
+        Some("pi") => "Pi",
+        Some(other) => other,
+        None => "This program",
+    }
+}
+
 /// One line at the top of a pane whose hc program is out of reach.
 fn render_disconnected_banner(
     app: &AppState,
@@ -515,12 +526,8 @@ fn render_disconnected_banner(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let message = if terminal
-        .hc_snapshot
-        .as_ref()
-        .is_some_and(crate::hc::state::RuntimeSnapshot::is_hibernated)
-    {
-        " Pi sleeping · focus pane to resume ".to_owned()
+    let message = if terminal.hc_asleep() {
+        format!(" ☾ {} {}", sleeping_agent(terminal), WAKING)
     } else {
         let reason = terminal
             .restore_error
@@ -567,6 +574,12 @@ pub(super) fn render_panes(
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
             rt.render(frame, info.inner_rect, show_cursor);
             render_pane_scrollbar(app, frame, info, rt);
+        } else if let Some(terminal) = terminal.filter(|terminal| terminal.hc_asleep()) {
+            frame.render_widget(
+                Paragraph::new(format!("☾ {} {}", sleeping_agent(terminal), WAKING))
+                    .wrap(Wrap { trim: false }),
+                info.inner_rect,
+            );
         } else if let Some(reason) = terminal.and_then(|terminal| terminal.restore_error.as_deref())
         {
             frame.render_widget(
@@ -574,13 +587,9 @@ pub(super) fn render_panes(
                 info.inner_rect,
             );
         }
-        if let Some(terminal) = terminal.filter(|terminal| {
-            terminal.hc_disconnected()
-                || terminal
-                    .hc_snapshot
-                    .as_ref()
-                    .is_some_and(crate::hc::state::RuntimeSnapshot::is_hibernated)
-        }) {
+        if let Some(terminal) =
+            terminal.filter(|terminal| terminal.hc_disconnected() || terminal.hc_asleep())
+        {
             render_disconnected_banner(app, frame, info.inner_rect, terminal);
         }
     }
@@ -1044,6 +1053,46 @@ mod tests {
             split_borders,
             frame,
         );
+    }
+
+    #[test]
+    fn asleep_pane_explains_waking_instead_of_the_raw_refusal() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("asleep")];
+        app.active = Some(0);
+        app.ensure_test_terminals();
+        let pane_id = app.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.workspaces[0].terminal_id(pane_id).unwrap().clone();
+        let mut terminal = app
+            .terminals
+            .remove(&terminal_id)
+            .unwrap()
+            .with_hc_binding(Some(
+                serde_json::json!({"core_id": "core", "address": "t1"}),
+            ));
+        terminal.hc_last_status = Some(serde_json::json!({"app": "claude-code", "state": "idle"}));
+        terminal.note_hc_attach_error(
+            r#"hc RPC rejected: {"code":-32000,"message":"t1 is hibernated"}"#.into(),
+        );
+        app.terminals.insert(terminal_id, terminal);
+        let runtimes = TerminalRuntimeRegistry::new();
+        let area = Rect::new(0, 0, 100, 24);
+        let layout = crate::ui::compute_tab_surface_for(
+            &app,
+            &runtimes,
+            Some(crate::ui::TabSurfaceTarget {
+                workspace_index: 0,
+                tab_index: 0,
+            }),
+            area,
+            false,
+            Default::default(),
+        );
+        let (buffer, _, _, _) =
+            crate::server::render_stream::render_tab_surface_virtual(&app, &runtimes, layout, area);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Claude is asleep"), "{text}");
+        assert!(!text.contains("RPC rejected"), "{text}");
     }
 
     #[test]

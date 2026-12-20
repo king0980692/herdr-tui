@@ -126,6 +126,22 @@ impl App {
         queued
     }
 
+    /// A focused pane being woken: retry its attach soon instead of on the
+    /// backoff its earlier "asleep" refusals built up, and never reset it to
+    /// zero so a wake that fails still backs off a little.
+    pub(crate) fn hurry_hc_recovery(&mut self, id: &TerminalId, within: std::time::Duration) {
+        if !self.hc_recovery.pending.contains_key(id) {
+            self.queue_hc_recovery(id.clone());
+        }
+        if let Some(pending) = self.hc_recovery.pending.get_mut(id) {
+            let soon = Instant::now() + within;
+            if pending.task.is_none() && pending.due > soon {
+                pending.due = soon;
+                pending.attempts = pending.attempts.min(2);
+            }
+        }
+    }
+
     pub(crate) fn queue_hc_recovery(&mut self, id: TerminalId) {
         if self
             .state
