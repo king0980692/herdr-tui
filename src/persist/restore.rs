@@ -1902,6 +1902,30 @@ mod tests {
             .state_labels
             .contains_key("sleeping"));
 
+        // The viewer was lost with its transport while hc put the program to sleep.
+        let mut lost = restore(false);
+        lost.apply_hc_snapshot(crate::hc::state::RuntimeSnapshot {
+            binding: crate::hc::state::TerminalBinding {
+                core_id: "core".into(),
+                address: "t1".into(),
+            },
+            terminal: serde_json::from_value(serde_json::json!({"address": "t1", "state": "live"}))
+                .unwrap(),
+            connected: false,
+            attached: false,
+            parked: false,
+            error: Some("hc transport disconnected".into()),
+        });
+        assert!(!lost.hc_asleep());
+        assert!(lost.note_hc_attach_error(
+            r#"hc RPC rejected: {"code":-32000,"message":"t1 is hibernated"}"#.into()
+        ));
+        assert!(lost.hc_asleep());
+        assert!(lost
+            .effective_presentation()
+            .state_labels
+            .contains_key("sleeping"));
+
         let awake = restore(false);
         assert!(!awake.hc_asleep());
         assert!(!awake

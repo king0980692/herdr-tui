@@ -143,13 +143,20 @@ impl HeadlessServer {
             else {
                 continue;
             };
-            let binding = match terminal.hc_snapshot.as_ref() {
+            let snapshot = terminal.hc_snapshot.as_ref();
+            let binding = match snapshot {
                 Some(snapshot) if snapshot.connected && snapshot.is_hibernated() => {
                     snapshot.binding.clone()
                 }
-                // A sleeping terminal has no PTY to attach to after a Herdr restart.
-                // Probe the binding, then wake only if hc confirms it is sleeping.
-                None => {
+                Some(snapshot) if snapshot.connected => {
+                    self.hibernation.next_wake_attempt.remove(id);
+                    continue;
+                }
+                // A sleeping terminal has no PTY to attach to after a Herdr restart,
+                // and a viewer lost with its transport (the Mac slept) never hears
+                // that hc still holds it asleep. Probe the binding, then wake only if
+                // hc confirms it is sleeping.
+                _ => {
                     let Some(binding) = terminal
                         .hc_binding
                         .as_ref()
@@ -159,11 +166,8 @@ impl HeadlessServer {
                     };
                     binding
                 }
-                Some(_) => {
-                    self.hibernation.next_wake_attempt.remove(id);
-                    continue;
-                }
             };
+            let probe = !snapshot.is_some_and(|snapshot| snapshot.connected);
             let next = self
                 .hibernation
                 .next_wake_attempt
@@ -171,7 +175,7 @@ impl HeadlessServer {
                 .or_insert(now);
             if now >= *next {
                 *next = now + Duration::from_secs(30);
-                factory.set_hc_hibernation(&binding, None, terminal.hc_snapshot.is_none());
+                factory.set_hc_hibernation(&binding, None, probe);
             }
         }
 
