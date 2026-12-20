@@ -98,6 +98,34 @@ impl App {
     pub(crate) fn cancel_hc_recovery(&mut self, id: &TerminalId) {
         self.hc_recovery.pending.remove(id);
     }
+    /// A shown pane whose live viewer is gone gets a new one, even when this
+    /// app never heard of the loss (its update was lost, or the source
+    /// reconnected underneath without a new generation).
+    pub(crate) fn recover_dead_hc_viewer(&mut self, id: &TerminalId) -> bool {
+        if self.hc_recovery.pending.contains_key(id) {
+            return false;
+        }
+        let Some(live) = self
+            .terminal_runtimes
+            .get(id)
+            .and_then(TerminalRuntime::hc_snapshot)
+            .filter(|snapshot| !snapshot.connected)
+        else {
+            return false;
+        };
+        if let Some(terminal) = self.state.terminals.get_mut(id) {
+            if terminal.hc_snapshot.as_ref() != Some(&live) {
+                terminal.apply_hc_snapshot(live);
+            }
+        }
+        self.queue_hc_recovery(id.clone());
+        let queued = self.hc_recovery.pending.contains_key(id);
+        if queued {
+            tracing::info!(terminal = %id, "hc viewer of a shown pane was gone; reattaching");
+        }
+        queued
+    }
+
     pub(crate) fn queue_hc_recovery(&mut self, id: TerminalId) {
         if self
             .state
@@ -241,10 +269,14 @@ impl App {
                 self.hc_recovery.pending.remove(&id);
                 continue;
             }
-            let Ok((generation, client, executor)) = self.terminal_factory.attach_source(&binding)
-            else {
-                self.hc_recovery.pending.remove(&id);
-                continue;
+            let (generation, client, executor) = match self.terminal_factory.attach_source(&binding)
+            {
+                Ok(source) => source,
+                Err(error) => {
+                    tracing::info!(terminal = %id, %error, "hc recovery dropped: source unavailable");
+                    self.hc_recovery.pending.remove(&id);
+                    continue;
+                }
             };
             let token = self.hc_recovery.pending[&id].token.clone();
             let send = self.hc_recovery.send.clone();

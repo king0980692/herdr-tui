@@ -37,6 +37,7 @@ impl HeadlessServer {
             }
         }
         let ids: Vec<_> = self.app.state.terminals.keys().cloned().collect();
+        let mut dead = Vec::new();
         for id in ids {
             let Some(runtime) = self.app.terminal_runtimes.get(&id) else {
                 continue;
@@ -45,6 +46,10 @@ impl HeadlessServer {
                 continue;
             };
             if visible.contains(&id) {
+                if !snapshot.connected {
+                    dead.push(id);
+                    continue;
+                }
                 let sleeping = matches!(
                     snapshot
                         .terminal
@@ -59,6 +64,9 @@ impl HeadlessServer {
             } else {
                 runtime.park_hc_viewer();
             }
+        }
+        for id in dead {
+            self.app.recover_dead_hc_viewer(&id);
         }
     }
 }

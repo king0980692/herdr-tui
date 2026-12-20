@@ -101,6 +101,78 @@ async fn hc_recovery_initial_offline_attaches_only_saved_binding_and_keeps_publi
     app.state.assert_invariants_for_test();
 }
 #[tokio::test]
+async fn a_shown_pane_whose_viewer_died_unnoticed_reattaches() {
+    let (factory, source) = TerminalFactory::test_source(None);
+    let mut app = app(factory);
+    restore_into(
+        &mut app,
+        &saved(json!({"core_id":"core-test","address":"t1"})),
+    );
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    let id = app.state.workspaces[0].tabs[0]
+        .terminal_id(pane)
+        .unwrap()
+        .clone();
+    let (old_client, mut old_server) = test_client();
+    publish(&source, 2, Some(old_client.clone()));
+    app.hc_source_changed(2);
+    app.run_hc_recovery(std::time::Instant::now());
+    tokio::join!(finish(&mut app, &id), attach(&mut old_server));
+    assert!(
+        !app.recover_dead_hc_viewer(&id),
+        "a live viewer is left alone"
+    );
+
+    // The viewer dies but this app never hears of it, and the source comes
+    // back underneath without a new generation (hc reconnected its own SSH).
+    app.terminal_runtimes.stop_watcher(&id);
+    old_client.disconnect();
+    timeout(Duration::from_secs(2), async {
+        while app
+            .terminal_runtimes
+            .get(&id)
+            .unwrap()
+            .hc_snapshot()
+            .unwrap()
+            .connected
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("viewer did not notice the lost transport");
+    let (new_client, mut new_server) = test_client();
+    publish(&source, 2, Some(new_client.clone()));
+
+    assert!(app.recover_dead_hc_viewer(&id));
+    assert!(!app.recover_dead_hc_viewer(&id), "queued once");
+    app.run_hc_recovery(std::time::Instant::now());
+    let wait = async {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let event = app.event_rx.recv().await.unwrap();
+                let ready = matches!(event, AppEvent::HcRecoveryReady);
+                app.handle_internal_event(event);
+                if ready {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    };
+    tokio::join!(wait, attach(&mut new_server));
+    let snapshot = app
+        .terminal_runtimes
+        .get(&id)
+        .unwrap()
+        .hc_snapshot()
+        .unwrap();
+    assert!(snapshot.connected && snapshot.attached);
+    assert!(app.state.terminals[&id].restore_error.is_none());
+}
+
+#[tokio::test]
 async fn hc_recovery_replaces_attachment_without_replaying_input_or_accepting_old_updates() {
     let (factory, source) = TerminalFactory::test_source(None);
     let mut app = app(factory);
