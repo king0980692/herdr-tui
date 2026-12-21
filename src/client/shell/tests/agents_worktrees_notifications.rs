@@ -940,13 +940,16 @@ fn sleeping_agent_shows_sleep_icon_in_agent_sidebar() {
 
     let frame = state.compose(106, 30).expect("agent sidebar frame");
     let text = frame_rows(&frame).join("\n");
-    assert!(text.contains("☾"), "frame: {text}");
+    assert!(text.contains(crate::ui::SLEEP_ICON), "frame: {text}");
     assert!(text.contains("sleeping"), "frame: {text}");
 
     state.sidebar_collapsed = true;
     let compact = state.compose(106, 30).expect("compact agent sidebar frame");
     let compact_text = frame_rows(&compact).join("\n");
-    assert!(compact_text.contains("☾"), "frame: {compact_text}");
+    assert!(
+        compact_text.contains(crate::ui::SLEEP_ICON),
+        "frame: {compact_text}"
+    );
 }
 
 #[test]
@@ -994,11 +997,11 @@ fn workspace_row_shows_sleep_icon_only_when_all_its_agents_sleep() {
     };
 
     let asleep = workspace_row(vec![agent("pane_1", true)]);
-    assert!(asleep.contains('☾'), "row: {asleep}");
+    assert!(asleep.contains(crate::ui::SLEEP_ICON), "row: {asleep}");
     let mixed = workspace_row(vec![agent("pane_1", true), agent("pane_2", false)]);
-    assert!(!mixed.contains('☾'), "row: {mixed}");
+    assert!(!mixed.contains(crate::ui::SLEEP_ICON), "row: {mixed}");
     let empty = workspace_row(Vec::new());
-    assert!(!empty.contains('☾'), "row: {empty}");
+    assert!(!empty.contains(crate::ui::SLEEP_ICON), "row: {empty}");
 }
 
 #[test]

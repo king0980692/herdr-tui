@@ -49,6 +49,8 @@ pub(crate) use self::widgets::{centered_popup_rect, modal_stack_areas};
 use crate::app::AppState;
 use crate::terminal::TerminalRuntimeRegistry;
 
+/// Nerd Font's sleep glyph (nf-md-sleep), shown for a hibernated agent.
+pub(crate) const SLEEP_ICON: &str = "\u{f04b2}";
 pub fn compute_view_with_runtime_registry(
     app: &mut AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,

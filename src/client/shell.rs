@@ -246,7 +246,7 @@ fn agent_sleeping(agent: &crate::protocol::ClientShellAgent) -> bool {
 }
 
 fn sleep_icon() -> &'static str {
-    "☾"
+    crate::ui::SLEEP_ICON
 }
 
 fn sleep_color(palette: &Palette) -> ratatui::style::Color {

@@ -527,7 +527,12 @@ fn render_disconnected_banner(
         return;
     }
     let message = if terminal.hc_asleep() {
-        format!(" ☾ {} {}", sleeping_agent(terminal), WAKING)
+        format!(
+            " {} {} {}",
+            crate::ui::SLEEP_ICON,
+            sleeping_agent(terminal),
+            WAKING
+        )
     } else {
         let reason = terminal
             .restore_error
@@ -576,8 +581,13 @@ pub(super) fn render_panes(
             render_pane_scrollbar(app, frame, info, rt);
         } else if let Some(terminal) = terminal.filter(|terminal| terminal.hc_asleep()) {
             frame.render_widget(
-                Paragraph::new(format!("☾ {} {}", sleeping_agent(terminal), WAKING))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(format!(
+                    "{} {} {}",
+                    crate::ui::SLEEP_ICON,
+                    sleeping_agent(terminal),
+                    WAKING
+                ))
+                .wrap(Wrap { trim: false }),
                 info.inner_rect,
             );
         } else if let Some(reason) = terminal.and_then(|terminal| terminal.restore_error.as_deref())
