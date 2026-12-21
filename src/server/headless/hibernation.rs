@@ -253,6 +253,9 @@ impl HeadlessServer {
                         turn,
                     });
             if let (Some(pid), Some(turn)) = (pid, turn) {
+                if factory.hc_hibernation_refused(&snapshot.binding.address, pid, turn) {
+                    continue;
+                }
                 if candidate.due(now, Some(pid), Some(turn), timeout) {
                     tracing::info!(terminal = %id, address = %snapshot.binding.address, "hibernation requested");
                     factory.set_hc_hibernation(&snapshot.binding, Some((pid, turn)), false);

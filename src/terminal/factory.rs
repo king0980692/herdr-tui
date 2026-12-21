@@ -74,6 +74,17 @@ pub(crate) async fn attach_verified_execution(
     .await?
 }
 
+/// Holders started by a core without hibernation report no instances; only
+/// programs started after an upgrade can sleep.
+const HOLDER_PREDATES_HIBERNATION: &str = "terminal holder predates hibernation support";
+
+/// hc's rejections that stay true until the program or its turn changes: a
+/// program that never reported an authenticated resume record. Busy programs
+/// and extra viewers are passing states, asked about again next time.
+fn hibernation_refused_for_good(error: &str) -> bool {
+    error.contains("live authenticated resume owner")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TerminalCommand<'a> {
     Shell(PaneShellConfig<'a>),
@@ -333,8 +344,16 @@ impl TerminalFactory {
             return;
         }
         let address = binding.address.clone();
+        let refused = Arc::clone(&host.hibernation_refused);
         host.executor.spawn(async move {
             let target = json!({"terminal": address});
+            let refuse = |reason: &str| {
+                let Some(candidate) = sleep_candidate else { return };
+                tracing::info!(%address, reason, "hc will not hibernate this terminal until its program or turn changes");
+                if let Ok(mut refused) = refused.lock() {
+                    refused.insert(address.clone(), candidate);
+                }
+            };
             let request = async {
                 let params = if let Some((pid, turn)) = sleep_candidate {
                     let identity = client.call("terminal.identity", target.clone()).await?;
@@ -352,12 +371,14 @@ impl TerminalFactory {
                     } else if !identity["holder_instance"].is_string()
                         || !identity["program_instance"].is_string()
                     {
-                        // Holders started by a core without hibernation report no
-                        // instances; only programs started after an upgrade can sleep.
-                        Some("terminal holder predates hibernation support")
+                        Some(HOLDER_PREDATES_HIBERNATION)
                     } else {
                         None
                     };
+                    if skip == Some(HOLDER_PREDATES_HIBERNATION) {
+                        refuse(HOLDER_PREDATES_HIBERNATION);
+                        return Ok(false);
+                    }
                     if let Some(reason) = skip {
                         tracing::info!(%address, reason, "hc terminal hibernation skipped");
                         return Ok(false);
@@ -376,10 +397,30 @@ impl TerminalFactory {
             match tokio::time::timeout(Duration::from_secs(20), request).await {
                 Ok(Ok(false)) => {}
                 Ok(Ok(true)) => tracing::info!(%address, method, "hc terminal hibernation request completed"),
+                Ok(Err(error)) if hibernation_refused_for_good(&error.to_string()) => {
+                    refuse("no live authenticated resume owner");
+                }
                 Ok(Err(error)) => tracing::warn!(%error, %address, method, "hc terminal hibernation request failed"),
                 Err(_) => tracing::warn!(%address, method, "hc terminal hibernation request timed out"),
             }
         });
+    }
+
+    /// Whether hc already refused to let this terminal's program sleep at
+    /// this turn for a reason another request at the same turn cannot change.
+    pub(crate) fn hc_hibernation_refused(&self, address: &str, pid: u64, turn: u64) -> bool {
+        let Self::Hc(host) = self else { return false };
+        let Ok(mut refused) = host.hibernation_refused.lock() else {
+            return false;
+        };
+        match refused.get(address) {
+            Some(&candidate) if candidate == (pid, turn) => true,
+            Some(_) => {
+                refused.remove(address);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Pins one of this core's terminals (hc's own pin, `herdr.pinned`, which
@@ -1424,6 +1465,45 @@ async fn place_split_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_resume_owner_stops_hibernation_requests() {
+        let rejected = |message: &str| {
+            format!(
+                r#"hc RPC rejected: {{"code":-32000,"data":{{"kind":"unavailable"}},"message":"{message}"}}"#
+            )
+        };
+        assert!(hibernation_refused_for_good(&rejected(
+            "hibernation requires a kept terminal with a live authenticated resume owner"
+        )));
+        assert!(!hibernation_refused_for_good(&rejected(
+            "the program is not idle or has pending input or work"
+        )));
+        assert!(!hibernation_refused_for_good(&rejected(
+            "more than one viewer is attached"
+        )));
+    }
+
+    #[test]
+    fn a_refused_terminal_is_asked_again_once_its_program_or_turn_changes() {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let _guard = runtime.enter();
+        let (factory, _send) = TerminalFactory::test_source(None);
+        let TerminalFactory::Hc(host) = &factory else {
+            panic!("hc factory");
+        };
+        host.hibernation_refused
+            .lock()
+            .expect("refusals")
+            .insert("t1".into(), (7, 3));
+        assert!(factory.hc_hibernation_refused("t1", 7, 3));
+        assert!(!factory.hc_hibernation_refused("t2", 7, 3));
+        assert!(!factory.hc_hibernation_refused("t1", 7, 4));
+        assert!(
+            !factory.hc_hibernation_refused("t1", 7, 3),
+            "a new turn forgets the refusal"
+        );
+    }
     #[test]
     fn hc_saved_executor_startup_failure_never_becomes_a_local_factory() {
         let result = TerminalFactory::connect_saved("saved-profile".into(), |source| {
