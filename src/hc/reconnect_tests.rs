@@ -101,6 +101,36 @@ async fn hc_recovery_initial_offline_attaches_only_saved_binding_and_keeps_publi
     app.state.assert_invariants_for_test();
 }
 #[tokio::test]
+async fn a_confirmed_wake_retries_the_attach_at_once_without_backoff() {
+    let (factory, source) = TerminalFactory::test_source(None);
+    let mut app = app(factory);
+    restore_into(
+        &mut app,
+        &saved(json!({"core_id":"core-test","address":"t1"})),
+    );
+    let pane = app.state.workspaces[0].tabs[0].root_pane;
+    let id = app.state.workspaces[0].tabs[0]
+        .terminal_id(pane)
+        .unwrap()
+        .clone();
+    let (client, _server) = test_client();
+    publish(&source, 2, Some(client));
+    app.hc_source_changed(2);
+    // Earlier "asleep" refusals built up a long backoff.
+    app.hc_recovery_backoff_for_test(&id, Some(5)).unwrap();
+
+    app.hurry_hc_recovery(&id, Duration::from_secs(2));
+    let (_, attempts) = app.hc_recovery_backoff_for_test(&id, None).unwrap();
+    assert_eq!(attempts, 2, "an unconfirmed wake keeps a little backoff");
+
+    app.hc_recovery_backoff_for_test(&id, Some(5)).unwrap();
+    app.hurry_hc_recovery(&id, Duration::ZERO);
+    let (due, attempts) = app.hc_recovery_backoff_for_test(&id, None).unwrap();
+    assert_eq!(attempts, 0, "a confirmed wake retries quickly");
+    assert!(due <= std::time::Instant::now());
+}
+
+#[tokio::test]
 async fn a_shown_pane_whose_viewer_died_unnoticed_reattaches() {
     let (factory, source) = TerminalFactory::test_source(None);
     let mut app = app(factory);

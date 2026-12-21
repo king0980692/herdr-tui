@@ -345,6 +345,7 @@ impl TerminalFactory {
         }
         let address = binding.address.clone();
         let refused = Arc::clone(&host.hibernation_refused);
+        let woken = Arc::clone(&host.woken);
         host.executor.spawn(async move {
             let target = json!({"terminal": address});
             let refuse = |reason: &str| {
@@ -396,7 +397,14 @@ impl TerminalFactory {
             };
             match tokio::time::timeout(Duration::from_secs(20), request).await {
                 Ok(Ok(false)) => {}
-                Ok(Ok(true)) => tracing::info!(%address, method, "hc terminal hibernation request completed"),
+                Ok(Ok(true)) => {
+                    tracing::info!(%address, method, "hc terminal hibernation request completed");
+                    if sleep_candidate.is_none() {
+                        if let Ok(mut woken) = woken.lock() {
+                            woken.insert(address.clone());
+                        }
+                    }
+                }
                 Ok(Err(error)) if hibernation_refused_for_good(&error.to_string()) => {
                     refuse("no live authenticated resume owner");
                 }
@@ -404,6 +412,17 @@ impl TerminalFactory {
                 Err(_) => tracing::warn!(%address, method, "hc terminal hibernation request timed out"),
             }
         });
+    }
+
+    /// Takes the addresses of terminals hc woke since the last call.
+    pub(crate) fn take_hc_woken(&self) -> std::collections::HashSet<String> {
+        let Self::Hc(host) = self else {
+            return Default::default();
+        };
+        host.woken
+            .lock()
+            .map(|mut woken| std::mem::take(&mut *woken))
+            .unwrap_or_default()
     }
 
     /// Whether hc already refused to let this terminal's program sleep at

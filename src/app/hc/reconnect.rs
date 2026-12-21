@@ -137,9 +137,27 @@ impl App {
             let soon = Instant::now() + within;
             if pending.task.is_none() && pending.due > soon {
                 pending.due = soon;
-                pending.attempts = pending.attempts.min(2);
+                // hc confirmed the wake (`within` is zero): the program is
+                // back, so retry quickly; otherwise keep a little backoff.
+                pending.attempts = pending.attempts.min(if within.is_zero() { 0 } else { 2 });
             }
         }
+    }
+
+    /// A pending recovery's due time and attempt count, after optionally
+    /// setting the attempt count (as earlier failures would have).
+    #[cfg(test)]
+    pub(crate) fn hc_recovery_backoff_for_test(
+        &mut self,
+        id: &TerminalId,
+        attempts: Option<u32>,
+    ) -> Option<(Instant, u32)> {
+        let pending = self.hc_recovery.pending.get_mut(id)?;
+        if let Some(attempts) = attempts {
+            pending.attempts = attempts;
+            pending.due = Instant::now() + std::time::Duration::from_secs(30);
+        }
+        Some((pending.due, pending.attempts))
     }
 
     pub(crate) fn queue_hc_recovery(&mut self, id: TerminalId) {

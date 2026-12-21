@@ -93,7 +93,40 @@ impl HeadlessServer {
         }
     }
 
+    /// hc confirmed these terminals awake: attach their lost viewers now,
+    /// rather than on the next timed retry, so the woken agent shows at once.
+    fn reattach_woken(&mut self) {
+        let woken = self.app.terminal_factory.take_hc_woken();
+        if woken.is_empty() {
+            return;
+        }
+        let ids: Vec<TerminalId> = self
+            .app
+            .state
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| {
+                !terminal
+                    .hc_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.connected && s.attached)
+                    && terminal
+                        .hc_binding
+                        .as_ref()
+                        .and_then(|binding| binding.get("address"))
+                        .and_then(|address| address.as_str())
+                        .is_some_and(|address| woken.contains(address))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            tracing::info!(terminal = %id, "hc woke the terminal; reattaching now");
+            self.app.hurry_hc_recovery(&id, Duration::ZERO);
+        }
+    }
+
     pub(super) fn tick_hibernation(&mut self, now: Instant) {
+        self.reattach_woken();
         if self.hibernation.next_check.is_some_and(|next| now < next) {
             return;
         }
