@@ -53,16 +53,26 @@ vim.pack also rewrites the lock: it appends an entry for every plugin the commit
 
 `scripts/stack-tracks.json` is published with each release. It names what Pi, Pi-Bolt and Claude follow:
 
-- `"latest"`: the newest upstream version, checked on every timer run. Pi uses `mise latest pi`. Pi-Bolt reads the tag that `https://github.com/opensec-git/Pi-Bolt/releases/latest` redirects to (`bolt-v*`), without the GitHub API. Claude uses the `latest` dist-tag of `@anthropic-ai/claude-code` on the npm registry. The target is never below the minimum in `stack-versions.json`.
+- `"latest"`: the newest upstream version, checked on every timer run. Pi uses `mise latest pi`. Pi-Bolt reads the tag that `https://github.com/opensec-git/Pi-Bolt/releases/latest` redirects to (`pi-bolt-vX.Y.Z` from 1.5.1 on, `bolt-vX.Y.Z` before), without the GitHub API. Downloads try the tag name that matches the version first, then the other one. Claude uses the `latest` dist-tag of `@anthropic-ai/claude-code` on the npm registry. The target is never below the minimum in `stack-versions.json`.
 - `"X.Y.Z"`: frozen at that version. Use this to stop a bad upstream release from rolling out, then publish a release.
 
 Mise and Codex are not tracked and keep their minimum pins. A release without the file treats all pins as minimums.
 
 These versions are not kept in `stack-versions.json` because older reconcilers reject any non-numeric value there and could then never replace themselves.
 
-Each host caches what upstream answered in `~/.local/state/herdr-stack/upstream.json` for 3 hours, which keeps every host well inside the unauthenticated GitHub limit of 60 calls an hour. When upstream cannot be reached or answers nonsense, the last cached answer stands. With no answer at all, only that harness is reported as held; nothing is downgraded and other components continue.
+Each host caches what upstream answered in `~/.local/state/herdr-stack/upstream.json` for 3 hours, which keeps every host well inside the unauthenticated GitHub limit of 60 calls an hour. When upstream cannot be reached or answers nonsense, the last cached answer stands. The harness is still brought up to that cached version, but its status is `held` with a `stale:` reason instead of `ok`, so a broken lookup cannot hide behind an old answer. With no answer at all, only that harness is reported as held; nothing is downgraded and other components continue.
 
 New harness versions install on the next timer run, with no maintenance window, like Herdr. Running agents keep their binary; new sessions start the new one. Installs still require 6 GiB free and report success only after the active binary shows the new version. An installed version newer than the target (for example a Claude `next` build) is kept.
+
+### Pi-Bolt installation
+
+Pi-Bolt has one installation per host: `~/.pi-bolt/pi-bolt-<os>-<arch>`, the directory its own installer and `pi-bolt update` use. `~/.local/bin/pi-bolt` points at its `pi`, or at the installer's `pi-bolt-<os>-<arch>.start` script on Linux when one exists.
+
+- When `pi-bolt update` has installed a version at least as new as the one the launcher runs, the sync points the launcher there and downloads nothing.
+- Otherwise it downloads the checksummed archive and installs it in that same directory. The build it replaces is kept as `pi-bolt-<os>-<arch>.previous`, as the installer does, so `pi-bolt update --rollback` still works.
+- An installation older than the one the launcher runs is never used, so nothing is downgraded.
+
+Earlier reconcilers installed into `~/.pi-bolt/herdr-stack/bolt-vX.Y.Z`, which `pi-bolt update` never updated. Those directories are left alone and can be removed by hand once the launcher no longer points into them.
 
 ## Inspect or update now
 

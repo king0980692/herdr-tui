@@ -153,10 +153,17 @@ def latest_bolt():
             location = response.headers.get('Location') or ''
     except urllib.error.HTTPError as error:
         location = error.headers.get('Location') or ''
-    found = re.search(r'/releases/tag/bolt-v(\d+\.\d+\.\d+)$', location)
+    found = re.search(r'/releases/tag/(?:pi-)?bolt-v(\d+\.\d+\.\d+)$', location)
     if not found:
-        raise Held('Pi-Bolt latest release did not name a bolt-v tag')
+        raise Held(f'Pi-Bolt latest release names no pi-bolt-v or bolt-v tag: {location or "no redirect"}')
     return found.group(1)
+
+
+def bolt_tags(target):
+    """Pi-Bolt's release tags for a version, likeliest first: upstream
+    renamed bolt-vX.Y.Z to pi-bolt-vX.Y.Z from 1.5.1 on."""
+    new, old = f'pi-bolt-v{target}', f'bolt-v{target}'
+    return [new, old] if version(target) >= (1, 5, 1) else [old, new]
 
 
 def latest_claude():
@@ -165,12 +172,16 @@ def latest_claude():
 
 
 LATEST = {'pi': latest_pi, 'pi-bolt': latest_bolt, 'claude': latest_claude}
+# Why the last upstream_latest(name) fell back to a stale cached answer.
+STALE = {}
 
 
 def upstream_latest(name, now=None):
     """The newest upstream version of `name`, cached for UPSTREAM_TTL. When
-    upstream cannot be asked, the last answer stands; with none, it is held."""
+    upstream cannot be asked, the last answer stands but STALE[name] says why;
+    with none, it is held."""
     now = time.time() if now is None else now
+    STALE.pop(name, None)
     path = STATE / 'upstream.json'
     try:
         cache = json.loads(path.read_text())
@@ -181,14 +192,17 @@ def upstream_latest(name, now=None):
     cached = entry.get('version') if isinstance(entry.get('version'), str) and version(entry['version']) else None
     if cached and 0 <= now - float(entry.get('at') or 0) < UPSTREAM_TTL:
         return cached
+    problem = 'upstream answered no version'
     try:
         found = version(LATEST[name]())
-    except (Held, OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+    except (Held, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         found = ()
+        problem = str(error) if isinstance(error, Held) else f'{type(error).__name__}: {error}'
     if not found:
         if cached:
+            STALE[name] = problem
             return cached
-        raise Held(f'latest {name} unknown upstream; nothing changed')
+        raise Held(f'latest {name} unknown upstream ({problem}); nothing changed')
     resolved = '.'.join(map(str, found))
     cache[name] = {'version': resolved, 'at': now}
     publish(path, (json.dumps(cache, indent=2) + '\n').encode())
@@ -206,6 +220,18 @@ def track_target(name, pins, tracks):
         return track
     latest = upstream_latest(name)
     return max(latest, pins[name], key=version)
+
+
+def update_tracked(name, pins, tracks, update):
+    """Bring a tracked harness up to its target. A 'latest' target taken from
+    a cached answer upstream no longer confirms is held as stale, never ok,
+    even when the update itself went through."""
+    target = track_target(name, pins, tracks)
+    stale = STALE.get(name) if tracks.get(name) == 'latest' else None
+    detail = f'{update(target)} (target {target}, {tracks.get(name, "minimum")})'
+    if stale:
+        raise Held(f'{detail}; stale: latest unresolved upstream ({stale}), kept the cached answer')
+    return detail
 
 
 def asset_digest(release, name):
@@ -644,37 +670,88 @@ def harness(apply, command, target, installer, local_only=True):
     return '.'.join(map(str, after))
 
 
+def bolt_version(command):
+    """The Pi-Bolt version `command` reports, () when it is missing."""
+    if not (command.is_file() and os.access(command, os.X_OK)):
+        return ()
+    output = run(command, '--version').decode(errors='replace')
+    # "Pi-Bolt 1.6.0, Pi 1.10.0, ..." and before 1.5.0 "1.10.0 (Pi-Bolt 1.4.9, ...)".
+    found = re.search(r'Pi-Bolt (\d+\.\d+\.\d+)', output)
+    if not found:
+        raise Held(f'unrecognized Pi-Bolt build at {command}')
+    return version(found.group(1))
+
+
+def bolt_prefix():
+    os_name = {'Darwin': 'darwin', 'Linux': 'linux'}[platform.system()]
+    arch = {'x86_64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}[platform.machine()]
+    return f'pi-bolt-{os_name}-{arch}'
+
+
+def bolt_entry(root, prefix):
+    """What the launcher runs for the installation `pi-bolt update` keeps at
+    ~/.pi-bolt/<prefix>: the installer's Linux start script when it wrote one."""
+    start = root / f'{prefix}.start'
+    return start if platform.system() == 'Linux' and start.is_file() else root / prefix / 'pi'
+
+
+def link_bolt(entry):
+    with tempfile.TemporaryDirectory(dir=BIN) as tmp:
+        link = Path(tmp) / 'pi-bolt'
+        link.symlink_to(entry)
+        os.replace(link, BIN / 'pi-bolt')
+
+
 def bolt(apply, target, bootstrap=False):
+    """Keep one Pi-Bolt installation, the one `pi-bolt update` also updates:
+    ~/.pi-bolt/pi-bolt-<os>-<arch>, with the launcher pointing at it. An
+    older stack-sync kept its own copies under ~/.pi-bolt/herdr-stack, which
+    `pi-bolt update` never touched; those are left in place, never preferred
+    over a newer shared installation, and never used to downgrade."""
     exe = BIN / 'pi-bolt'
+    root = HOME / '.pi-bolt'
+    prefix = bolt_prefix()
+    shared = root / prefix
     existing = exe.is_file()
     if not existing and not bootstrap:
         return 'not installed; no bootstrap attempted'
-    if existing:
-        output = run(exe, '--version').decode(errors='replace')
-        found = re.search(r'Pi-Bolt (\d+\.\d+\.\d+)', output)
-        if not found:
-            raise Held('unrecognized Pi-Bolt build')
-        if version(found.group(1)) >= version(target):
-            return found.group(1)
-    if not apply:
-        return f'would update to {target}'
-    root = HOME / '.pi-bolt'
     if (existing or exe.is_symlink()) and (not exe.is_symlink() or root.resolve() not in exe.resolve().parents):
         raise Held('Pi-Bolt launcher is not managed by ~/.pi-bolt')
+    current = bolt_version(exe) if existing else ()
+    installed = bolt_version(shared / 'pi')
+    entry = bolt_entry(root, prefix)
+    uses_shared = existing and (shared.resolve() in exe.resolve().parents or exe.resolve() == entry.resolve())
+    note = ''
+    if installed and installed >= current and not uses_shared:
+        # `pi-bolt update` installed this; the launcher still ran an older copy.
+        if not apply:
+            return f'would point the launcher at {entry} ({".".join(map(str, installed))})'
+        link_bolt(entry)
+        current, note = installed, f'; launcher now runs {entry}'
+    if current and current >= version(target):
+        return '.'.join(map(str, current)) + note
+    if not apply:
+        return f'would update to {target}'
     if shutil.disk_usage(HOME).free < 6 * 1024**3:
         raise Held('less than 6 GiB free; installer skipped')
-    os_name = {'Darwin': 'darwin', 'Linux': 'linux'}[platform.system()]
-    arch = {'x86_64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}[platform.machine()]
-    prefix = f'pi-bolt-{os_name}-{arch}'
     name = f'{prefix}.tar.gz'
-    tag = f'bolt-v{target}'
-    release = fetch_json(f'https://api.github.com/repos/opensec-git/Pi-Bolt/releases/tags/{tag}')
+    release = tag = None
+    for candidate in bolt_tags(target):
+        try:
+            release = fetch_json(f'https://api.github.com/repos/opensec-git/Pi-Bolt/releases/tags/{candidate}')
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            continue
+        tag = candidate
+        break
+    if release is None:
+        raise Held(f'no Pi-Bolt release tagged {" or ".join(bolt_tags(target))}')
     asset = next((a for a in release['assets'] if a['name'] == name), None)
     if not asset or not re.fullmatch(r'sha256:[a-f0-9]{64}', asset.get('digest') or ''):
         raise Held('no checksummed Pi-Bolt archive for this platform')
-    dest = root / 'herdr-stack' / tag
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix='.herdr-stack-') as tmp:
         archive = Path(tmp) / 'downloads' / name
         archive.parent.mkdir()
         url = f'https://github.com/opensec-git/Pi-Bolt/releases/download/{tag}/{name}'
@@ -708,15 +785,18 @@ def bolt(apply, target, bootstrap=False):
                         shutil.copyfileobj(src, out)
                     path.chmod(0o755 if item.mode & 0o111 else 0o644)
         directory = unpack / prefix if (unpack / prefix).is_dir() else unpack
-        if ('Pi-Bolt ' + target) not in run(directory / 'pi', '--version').decode(errors='replace'):
+        if bolt_version(directory / 'pi') != version(target):
             raise Held('downloaded Pi-Bolt version did not match')
-        if dest.exists():
-            raise Held('version directory already exists; manual review required')
-        directory.rename(dest)
-    with tempfile.TemporaryDirectory(dir=BIN) as tmp:
-        link = Path(tmp) / 'pi-bolt'
-        link.symlink_to(dest / 'pi')
-        os.replace(link, exe)
+        # The installer's layout: the build replaced is kept for `pi-bolt update --rollback`.
+        if shared.exists():
+            previous = root / f'{prefix}.previous'
+            if previous.exists():
+                shutil.rmtree(previous)
+            shared.rename(previous)
+        directory.rename(shared)
+    link_bolt(bolt_entry(root, prefix))
+    if bolt_version(exe) != version(target):
+        raise Held(f'installed Pi-Bolt {target}; the launcher does not run it')
     return target
 
 
@@ -1082,9 +1162,7 @@ def main():
             # Each harness resolves on its own: one upstream down holds only it.
             if tracks_error is not None:
                 raise Held(tracks_error)
-            target = track_target(name, pins, tracks)
-            detail = update(target)
-            return f'{detail} (target {target}, {tracks.get(name, "minimum")})'
+            return update_tracked(name, pins, tracks, update)
 
         def extension_action():
             if result['components']['dotfiles']['state'] != 'ok':

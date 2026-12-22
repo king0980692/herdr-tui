@@ -250,9 +250,115 @@ class StackSync(unittest.TestCase):
         opener = type('Opener', (), {'open': lambda self, request, timeout: (_ for _ in ()).throw(error)})()
         with patch.object(stack.urllib.request, 'build_opener', return_value=opener):
             self.assertEqual(stack.latest_bolt(), '1.4.1')
+        # Upstream renamed its tags from 1.5.1 on.
+        error.headers = {'Location': 'https://github.com/opensec-git/Pi-Bolt/releases/tag/pi-bolt-v1.6.0'}
+        with patch.object(stack.urllib.request, 'build_opener', return_value=opener):
+            self.assertEqual(stack.latest_bolt(), '1.6.0')
         error.headers = {'Location': 'https://github.com/opensec-git/Pi-Bolt/releases/tag/v9'}
         with patch.object(stack.urllib.request, 'build_opener', return_value=opener), self.assertRaises(stack.Held):
             stack.latest_bolt()
+
+    def test_bolt_release_tags_try_the_name_upstream_used_for_that_version_first(self):
+        self.assertEqual(stack.bolt_tags('1.6.0'), ['pi-bolt-v1.6.0', 'bolt-v1.6.0'])
+        self.assertEqual(stack.bolt_tags('1.5.0'), ['bolt-v1.5.0', 'pi-bolt-v1.5.0'])
+
+    def test_an_unresolved_latest_is_held_as_stale_not_reported_ok(self):
+        pins = {'pi': '1.8.0', 'pi-bolt': '1.4.0', 'claude': '2.1.337'}
+        with tempfile.TemporaryDirectory() as root, patch.object(stack, 'STATE', Path(root)):
+            with patch.dict(stack.LATEST, {'pi-bolt': lambda: '1.5.0'}):
+                stack.upstream_latest('pi-bolt', now=1000)
+
+            def unparsable():
+                raise stack.Held('Pi-Bolt latest release names no pi-bolt-v or bolt-v tag: x')
+
+            updated = []
+            with patch.dict(stack.LATEST, {'pi-bolt': unparsable}), patch.object(stack.time, 'time', return_value=1000 + stack.UPSTREAM_TTL + 1):
+                with self.assertRaisesRegex(stack.Held, r'1\.5\.0 \(target 1\.5\.0, latest\); stale: .*no pi-bolt-v or bolt-v tag'):
+                    stack.update_tracked('pi-bolt', pins, {'pi-bolt': 'latest'}, lambda t: updated.append(t) or t)
+            self.assertEqual(updated, ['1.5.0'], 'the cached target still applies; only the status is held')
+            with patch.dict(stack.LATEST, {'pi-bolt': lambda: '1.6.0'}), patch.object(stack.time, 'time', return_value=1000 + stack.UPSTREAM_TTL + 2):
+                self.assertEqual(stack.update_tracked('pi-bolt', pins, {'pi-bolt': 'latest'}, lambda t: t), '1.6.0 (target 1.6.0, latest)')
+
+    def bolt_home(self, root):
+        home = Path(root) / 'home'
+        (home / '.local/bin').mkdir(parents=True)
+        return home
+
+    @staticmethod
+    def fake_bolt(path, release):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho 'Pi-Bolt {release}, Pi 1.10.0, test, JIT off'\n")
+        path.chmod(0o755)
+
+    def test_bolt_launcher_moves_to_a_newer_pi_bolt_update_installation(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.bolt_home(root)
+            prefix = stack.bolt_prefix()
+            old, shared = home / '.pi-bolt/herdr-stack/bolt-v1.5.0/pi', home / f'.pi-bolt/{prefix}/pi'
+            self.fake_bolt(old, '1.5.0')
+            self.fake_bolt(shared, '1.6.0')
+            exe = home / '.local/bin/pi-bolt'
+            exe.symlink_to(old)
+            with patch.multiple(stack, HOME=home, BIN=home / '.local/bin'), patch.object(stack, 'fetch_json', side_effect=AssertionError('no download')):
+                self.assertIn('would point the launcher', stack.bolt(False, '1.6.0'))
+                self.assertEqual(exe.resolve(), old.resolve())
+                self.assertEqual(stack.bolt(True, '1.6.0'), f'1.6.0; launcher now runs {shared}')
+                self.assertEqual(exe.resolve(), shared.resolve())
+                self.assertEqual(stack.bolt(True, '1.6.0'), '1.6.0')
+
+    def test_bolt_launcher_never_moves_to_an_older_installation(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.bolt_home(root)
+            prefix = stack.bolt_prefix()
+            old, shared = home / '.pi-bolt/herdr-stack/bolt-v1.5.0/pi', home / f'.pi-bolt/{prefix}/pi'
+            self.fake_bolt(old, '1.5.0')
+            self.fake_bolt(shared, '1.4.9')
+            exe = home / '.local/bin/pi-bolt'
+            exe.symlink_to(old)
+            with patch.multiple(stack, HOME=home, BIN=home / '.local/bin'):
+                self.assertEqual(stack.bolt(True, '1.5.0'), '1.5.0')
+                self.assertEqual(exe.resolve(), old.resolve())
+
+    def test_bolt_installs_into_the_pi_bolt_update_directory_from_the_renamed_tag(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = self.bolt_home(root)
+            prefix = stack.bolt_prefix()
+            shared = home / f'.pi-bolt/{prefix}'
+            self.fake_bolt(shared / 'pi', '1.5.0')
+            exe = home / '.local/bin/pi-bolt'
+            exe.symlink_to(shared / 'pi')
+            script = b"#!/bin/sh\necho 'Pi-Bolt 1.6.0, Pi 1.10.0, test, JIT off'\n"
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode='w:gz') as tar:
+                info = tarfile.TarInfo(f'{prefix}/pi')
+                info.size, info.mode = len(script), 0o755
+                tar.addfile(info, io.BytesIO(script))
+            archive = buffer.getvalue()
+            asked = []
+
+            def fetch_json(url):
+                asked.append(url.rsplit('/', 1)[1])
+                if url.endswith('/pi-bolt-v1.6.0'):
+                    raise stack.urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+                return {'assets': [{'name': f'{prefix}.tar.gz', 'size': len(archive),
+                                    'digest': 'sha256:' + hashlib.sha256(archive).hexdigest()}]}
+
+            downloaded = []
+
+            def urlopen(url, timeout):
+                downloaded.append(url)
+                return io.BytesIO(archive)
+
+            with patch.multiple(stack, HOME=home, BIN=home / '.local/bin', fetch_json=fetch_json), \
+                    patch.object(stack.urllib.request, 'urlopen', urlopen), \
+                    patch.object(stack.shutil, 'disk_usage', return_value=type('U', (), {'free': 10 * 1024**3})()):
+                self.assertEqual(stack.bolt(True, '1.6.0'), '1.6.0')
+            self.assertEqual(asked, ['pi-bolt-v1.6.0', 'bolt-v1.6.0'])
+            self.assertIn('/download/bolt-v1.6.0/', downloaded[0])
+            self.assertIn('Pi-Bolt 1.6.0', (shared / 'pi').read_text())
+            self.assertIn('Pi-Bolt 1.5.0', (home / f'.pi-bolt/{prefix}.previous/pi').read_text(), 'kept for pi-bolt update --rollback')
+            self.assertEqual(exe.resolve(), (shared / 'pi').resolve())
+            self.assertFalse((home / '.pi-bolt/herdr-stack').exists())
 
     def test_a_newer_installed_harness_is_never_downgraded(self):
         with tempfile.TemporaryDirectory() as root:
