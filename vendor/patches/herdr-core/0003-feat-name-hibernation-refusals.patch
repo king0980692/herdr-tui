@@ -1,0 +1,149 @@
+diff --git a/crates/herdr-core/src/kept/hibernate.rs b/crates/herdr-core/src/kept/hibernate.rs
+index 2d87dae..2f0f661 100644
+--- a/crates/herdr-core/src/kept/hibernate.rs
++++ b/crates/herdr-core/src/kept/hibernate.rs
+@@ -13,6 +13,13 @@ fn unavailable(message: &str) -> RpcError {
+     RpcError::new("unavailable", message, "check terminal.get and terminal.identity before retrying")
+ }
+ 
++/// A refusal that holds until the program or its state changes, with the
++/// `reason` clients act on: `no_resume_owner` lasts until the program reports
++/// an authenticated resume record; `viewers` and `busy` pass on their own.
++fn refused(reason: &str, message: &str) -> RpcError {
++    unavailable(message).with_reason(reason)
++}
++
+ fn idle(t: &Terminal) -> bool {
+     t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
+         && !t.records.values().any(|s| matches!(s.state.as_str(), "working" | "blocked"))
+@@ -40,10 +47,10 @@ impl Core {
+                 return Err(unavailable("the expected program and holder are no longer current"));
+             }
+             if !t.keep || !t.resume.as_ref().is_some_and(Resume::hibernation_ready) {
+-                return Err(unavailable("hibernation requires a kept terminal with a live authenticated resume owner"));
++                return Err(refused("no_resume_owner", "hibernation requires a kept terminal with a live authenticated resume owner"));
+             }
+             if st.viewers.get(&id).is_some_and(|viewers| viewers.len() > 1) {
+-                return Err(unavailable("more than one viewer is attached"));
++                return Err(refused("viewers", "more than one viewer is attached"));
+             }
+             if !idle(t)
+                 || t.first_task_turn.is_some()
+@@ -53,7 +60,7 @@ impl Core {
+                 || st.queues.get(&id).is_some_and(|q| std::sync::Arc::strong_count(q) > 1)
+                 || st.gates.get(&id).is_some_and(crate::input::Gate::pending_for_hibernation)
+             {
+-                return Err(unavailable("the program is not idle or has pending input or work"));
++                return Err(refused("busy", "the program is not idle or has pending input or work"));
+             }
+             st.reg.terminals.get_mut(&id).expect("checked terminal").reason = Some("hibernating".into());
+             self.save(&st);
+diff --git a/crates/herdr-core/src/rpc.rs b/crates/herdr-core/src/rpc.rs
+index f70af8c..c985e79 100644
+--- a/crates/herdr-core/src/rpc.rs
++++ b/crates/herdr-core/src/rpc.rs
+@@ -9,14 +9,16 @@ pub struct RpcError {
+     pub kind: String,
+     pub message: String,
+     pub hint: String,
++    /// Why, within the kind, as a stable word clients may act on; most errors have none.
++    pub reason: Option<String>,
+ }
+ 
+ impl RpcError {
+     pub fn new(kind: &str, message: impl Into<String>, hint: impl Into<String>) -> Self {
+-        RpcError { code: -32000, kind: kind.into(), message: message.into(), hint: hint.into() }
++        RpcError { code: -32000, kind: kind.into(), message: message.into(), hint: hint.into(), reason: None }
+     }
+     fn protocol(code: i64, kind: &str, message: impl Into<String>) -> Self {
+-        RpcError { code, kind: kind.into(), message: message.into(), hint: "see `hc schema`".into() }
++        RpcError { code, kind: kind.into(), message: message.into(), hint: "see `hc schema`".into(), reason: None }
+     }
+     pub fn parse_error(message: impl Into<String>) -> Self {
+         Self::protocol(-32700, "parse_error", message)
+@@ -30,16 +32,24 @@ impl RpcError {
+     pub fn invalid_params(message: impl Into<String>) -> Self {
+         Self::protocol(-32602, "invalid_params", message)
+     }
++    pub fn with_reason(mut self, reason: &str) -> Self {
++        self.reason = Some(reason.into());
++        self
++    }
+     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+         self.hint = hint.into();
+         self
+     }
+     pub fn internal(message: impl Into<String>) -> Self {
+-        RpcError { code: -32603, kind: "internal".into(), message: message.into(), hint: String::new() }
++        RpcError { code: -32603, kind: "internal".into(), message: message.into(), hint: String::new(), reason: None }
+     }
+ 
+     pub fn to_json(&self) -> Value {
+-        json!({"code": self.code, "message": self.message, "data": {"kind": self.kind, "hint": self.hint}})
++        let mut data = json!({"kind": self.kind, "hint": self.hint});
++        if let Some(reason) = &self.reason {
++            data["reason"] = reason.as_str().into();
++        }
++        json!({"code": self.code, "message": self.message, "data": data})
+     }
+ 
+     pub fn from_json(v: &Value) -> RpcError {
+@@ -48,6 +58,7 @@ impl RpcError {
+             kind: v["data"]["kind"].as_str().unwrap_or("internal").into(),
+             message: v["message"].as_str().unwrap_or_default().into(),
+             hint: v["data"]["hint"].as_str().unwrap_or_default().into(),
++            reason: v["data"]["reason"].as_str().map(Into::into),
+         }
+     }
+ 
+diff --git a/crates/herdr-core/tests/resume.rs b/crates/herdr-core/tests/resume.rs
+index 152834c..d641df6 100644
+--- a/crates/herdr-core/tests/resume.rs
++++ b/crates/herdr-core/tests/resume.rs
+@@ -205,7 +205,8 @@ fn hibernation_keeps_the_address_and_resumes_only_on_request() {
+     assert!(rpc.call(2, "terminal.hibernate", stale)["error"].is_object());
+     let mut viewer = framed::Viewer::attach(s, &t, 80, 24, serde_json::json!({}));
+     let mut second = framed::Viewer::attach(s, &t, 80, 24, serde_json::json!({}));
+-    assert!(rpc.call(3, "terminal.hibernate", request.clone())["error"].is_object());
++    let crowded = rpc.call(3, "terminal.hibernate", request.clone());
++    assert_eq!(crowded["error"]["data"]["reason"], "viewers", "{crowded}");
+     second.conn.send(second.channel, herdr_core::wire::CLOSE, &[]);
+     second.until("detach acknowledgement", |v| v.closed.is_some());
+     let mut events = s.connect();
+@@ -267,12 +268,17 @@ fn hibernation_rejects_work_and_failed_wake_keeps_the_resume_record() {
+             viewer.shows("unsent-draft");
+             let sleep = rpc.call(2, "terminal.hibernate", request);
+             assert_eq!(sleep["error"]["data"]["kind"], "unavailable", "{sleep}");
++            assert_eq!(sleep["error"]["data"]["reason"], "busy", "{sleep}");
+             assert!(get(s, &t)["pid"].is_number());
+             return;
+         }
+         let sleep = rpc.call(2, "terminal.hibernate", request);
+-        if matches!(mode, "hibernate-working" | "hibernate-clear") {
+-            assert!(sleep["error"].is_object(), "{sleep}");
++        if mode == "hibernate-working" {
++            assert_eq!(sleep["error"]["data"]["reason"], "busy", "{sleep}");
++            assert!(get(s, &t)["pid"].is_number());
++        } else if mode == "hibernate-clear" {
++            // The program withdrew its resume record.
++            assert_eq!(sleep["error"]["data"]["reason"], "no_resume_owner", "{sleep}");
+             assert!(get(s, &t)["pid"].is_number());
+         } else {
+             assert_eq!(sleep["result"]["reason"], "hibernated", "{sleep}");
+diff --git a/schema/README.md b/schema/README.md
+index 0cc8ac3..f550189 100644
+--- a/schema/README.md
++++ b/schema/README.md
+@@ -115,7 +115,11 @@ terminal record: exited, killed, server_stop, ...).
+ `terminal.hibernate` accepts the terminal plus `holder_instance` and
+ `program_instance` from `terminal.identity`. It requires a kept terminal with
+ an authenticated OSC 7577 report, root OSC 7501 status `idle` or `done`, no
+-pending input, and at most one attached viewer. Successful hibernation closes
++pending input, and at most one attached viewer. A refusal is an `unavailable`
++error; when it holds until the program or its state changes, `data.reason`
++says which: `no_resume_owner` (no authenticated resume record, so asking
++again before the program reports one cannot succeed), `viewers` or `busy`.
++Successful hibernation closes
+ the stream and emits `lost` with reason `hibernated`. The terminal stays live
+ at its original address with no PID and is excluded from automatic recovery.
+ `terminal.get` can show `hibernating` or `waking` during a transition.

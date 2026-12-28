@@ -101,15 +101,23 @@ fn disconnected() -> io::Error {
     )
 }
 
+const REJECTED: &str = "hc RPC rejected: ";
+
 fn result(reply: Value) -> io::Result<Value> {
     if let Some(error) = reply.get("error") {
-        return Err(io::Error::other(format!("hc RPC rejected: {error}")));
+        return Err(io::Error::other(format!("{REJECTED}{error}")));
     }
     reply
         .get("result")
         .filter(|value| value.is_object())
         .cloned()
         .ok_or_else(|| invalid("hc RPC response has no result object"))
+}
+
+/// The JSON-RPC error object of a call hc rejected, or None for any other failure.
+pub(crate) fn rejection(error: &io::Error) -> Option<Value> {
+    let error = error.to_string();
+    serde_json::from_str(error.strip_prefix(REJECTED)?).ok()
 }
 
 impl Client {

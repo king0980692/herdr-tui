@@ -127,8 +127,17 @@ async fn sleep_check(
 /// hc's rejections that stay true until the program or its turn changes: a
 /// program that never reported an authenticated resume record. Busy programs
 /// and extra viewers are passing states, asked about again next time.
-fn hibernation_refused_for_good(error: &str) -> bool {
-    error.contains("live authenticated resume owner")
+fn hibernation_refused_for_good(error: &io::Error) -> bool {
+    let Some(rejection) = crate::hc::rejection(error) else {
+        return false;
+    };
+    match rejection["data"]["reason"].as_str() {
+        Some(reason) => reason == "no_resume_owner",
+        // A core from before refusals were named says it only in words.
+        None => rejection["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("live authenticated resume owner")),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -418,7 +427,7 @@ impl TerminalFactory {
                     tracing::info!(%address, "hc terminal hibernation request completed");
                     None
                 }
-                Ok(Err(error)) if hibernation_refused_for_good(&error.to_string()) => {
+                Ok(Err(error)) if hibernation_refused_for_good(&error) => {
                     Some("no live authenticated resume owner")
                 }
                 Ok(Err(error)) => {
@@ -1522,20 +1531,37 @@ mod tests {
 
     #[test]
     fn only_a_missing_resume_owner_stops_hibernation_requests() {
-        let rejected = |message: &str| {
-            format!(
-                r#"hc RPC rejected: {{"code":-32000,"data":{{"kind":"unavailable"}},"message":"{message}"}}"#
-            )
+        let rejected = |data: &str, message: &str| {
+            io::Error::other(format!(
+                r#"hc RPC rejected: {{"code":-32000,"data":{{"kind":"unavailable"{data}}},"message":"{message}"}}"#
+            ))
         };
+        let owner = "hibernation requires a kept terminal with a live authenticated resume owner";
         assert!(hibernation_refused_for_good(&rejected(
-            "hibernation requires a kept terminal with a live authenticated resume owner"
+            r#","reason":"no_resume_owner""#,
+            "any words"
         )));
+        for reason in ["busy", "viewers"] {
+            let data = format!(r#","reason":"{reason}""#);
+            assert!(
+                !hibernation_refused_for_good(&rejected(&data, owner)),
+                "the reason decides, not the words"
+            );
+        }
+        // A core from before refusals were named.
+        assert!(hibernation_refused_for_good(&rejected("", owner)));
         assert!(!hibernation_refused_for_good(&rejected(
+            "",
             "the program is not idle or has pending input or work"
         )));
         assert!(!hibernation_refused_for_good(&rejected(
+            "",
             "more than one viewer is attached"
         )));
+        assert!(
+            !hibernation_refused_for_good(&io::Error::other(owner)),
+            "only an hc rejection counts"
+        );
     }
 
     #[test]

@@ -85,6 +85,7 @@ jobs:
         run: |
           git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
           git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0002-feat-hibernate-terminal.patch"
+          git -C .local/hc-test-source apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0003-feat-name-hibernation-refusals.patch"
           cargo build --locked --manifest-path .local/hc-test-source/Cargo.toml -p herdr-core
           mkdir -p "$RUNNER_TEMP/herdr-hc-test-bin"
           ln -s "$GITHUB_WORKSPACE/.local/hc-test-source/target/debug/herdr-core" "$RUNNER_TEMP/herdr-hc-test-bin/hc"
@@ -272,6 +273,7 @@ jobs:
         run: |
           git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0001-feat-attest-live-terminal-executions.patch"
           git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0002-feat-hibernate-terminal.patch"
+          git apply "$GITHUB_WORKSPACE/vendor/patches/herdr-core/0003-feat-name-hibernation-refusals.patch"
           cargo build --release --locked -p herdr-core --target ${{ matrix.target }}
           core="target/${{ matrix.target }}/release/herdr-core"
           if [ "$RUNNER_OS" = Linux ]; then
