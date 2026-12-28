@@ -206,13 +206,13 @@ class StackSync(unittest.TestCase):
 
     def test_track_target_follows_latest_freezes_or_falls_back_to_the_minimum(self):
         pins = {'pi': '1.8.0', 'pi-bolt': '1.4.0', 'claude': '2.1.337'}
-        with patch.object(stack, 'upstream_latest', return_value='1.9.0') as latest:
+        with patch.object(stack, 'upstream_answer', return_value=('1.9.0', None)) as latest:
             self.assertEqual(stack.track_target('pi', pins, {'pi': 'latest'}), '1.9.0')
             self.assertEqual(stack.track_target('pi', pins, {'pi': '1.7.5'}), '1.7.5')
             self.assertEqual(stack.track_target('pi', pins, {}), '1.8.0')
             latest.assert_called_once_with('pi')
         # An upstream behind the release's minimum still brings hosts up to it.
-        with patch.object(stack, 'upstream_latest', return_value='1.3.9'):
+        with patch.object(stack, 'upstream_answer', return_value=('1.3.9', None)):
             self.assertEqual(stack.track_target('pi-bolt', pins, {'pi-bolt': 'latest'}), '1.4.0')
 
     def test_upstream_latest_is_cached_and_held_only_without_any_answer(self):

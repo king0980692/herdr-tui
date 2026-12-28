@@ -19,6 +19,7 @@ mod creation;
 mod custom_commands;
 mod git_refresh;
 mod hc;
+pub(crate) use hc::WakeRecovery;
 mod ids;
 mod popup;
 mod runtime;

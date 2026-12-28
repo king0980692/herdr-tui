@@ -172,16 +172,17 @@ def latest_claude():
 
 
 LATEST = {'pi': latest_pi, 'pi-bolt': latest_bolt, 'claude': latest_claude}
-# Why the last upstream_latest(name) fell back to a stale cached answer.
-STALE = {}
 
 
 def upstream_latest(name, now=None):
-    """The newest upstream version of `name`, cached for UPSTREAM_TTL. When
-    upstream cannot be asked, the last answer stands but STALE[name] says why;
-    with none, it is held."""
+    return upstream_answer(name, now)[0]
+
+
+def upstream_answer(name, now=None):
+    """The newest upstream version of `name`, cached for UPSTREAM_TTL, and
+    None or why it is stale. When upstream cannot be asked, the last answer
+    stands with the reason; with none, it is held."""
     now = time.time() if now is None else now
-    STALE.pop(name, None)
     path = STATE / 'upstream.json'
     try:
         cache = json.loads(path.read_text())
@@ -191,7 +192,7 @@ def upstream_latest(name, now=None):
     entry = cache.get(name) if isinstance(cache.get(name), dict) else {}
     cached = entry.get('version') if isinstance(entry.get('version'), str) and version(entry['version']) else None
     if cached and 0 <= now - float(entry.get('at') or 0) < UPSTREAM_TTL:
-        return cached
+        return cached, None
     problem = 'upstream answered no version'
     try:
         found = version(LATEST[name]())
@@ -200,34 +201,37 @@ def upstream_latest(name, now=None):
         problem = str(error) if isinstance(error, Held) else f'{type(error).__name__}: {error}'
     if not found:
         if cached:
-            STALE[name] = problem
-            return cached
+            return cached, problem
         raise Held(f'latest {name} unknown upstream ({problem}); nothing changed')
     resolved = '.'.join(map(str, found))
     cache[name] = {'version': resolved, 'at': now}
     publish(path, (json.dumps(cache, indent=2) + '\n').encode())
-    return resolved
+    return resolved, None
 
 
 def track_target(name, pins, tracks):
-    """The version `name` is brought up to: a frozen one as given, the
-    newest upstream (never below the release's minimum) for 'latest', and the
-    minimum alone when the release names no track."""
+    return track_answer(name, pins, tracks)[0]
+
+
+def track_answer(name, pins, tracks):
+    """The version `name` is brought up to, and None or why upstream's
+    answer behind it is stale: a frozen one as given, the newest upstream
+    (never below the release's minimum) for 'latest', and the minimum alone
+    when the release names no track."""
     track = tracks.get(name)
     if track is None:
-        return pins[name]
+        return pins[name], None
     if track != 'latest':
-        return track
-    latest = upstream_latest(name)
-    return max(latest, pins[name], key=version)
+        return track, None
+    latest, stale = upstream_answer(name)
+    return max(latest, pins[name], key=version), stale
 
 
 def update_tracked(name, pins, tracks, update):
     """Bring a tracked harness up to its target. A 'latest' target taken from
     a cached answer upstream no longer confirms is held as stale, never ok,
     even when the update itself went through."""
-    target = track_target(name, pins, tracks)
-    stale = STALE.get(name) if tracks.get(name) == 'latest' else None
+    target, stale = track_answer(name, pins, tracks)
     detail = f'{update(target)} (target {target}, {tracks.get(name, "minimum")})'
     if stale:
         raise Held(f'{detail}; stale: latest unresolved upstream ({stale}), kept the cached answer')
@@ -734,70 +738,52 @@ def bolt(apply, target, bootstrap=False):
         return f'would update to {target}'
     if shutil.disk_usage(HOME).free < 6 * 1024**3:
         raise Held('less than 6 GiB free; installer skipped')
-    name = f'{prefix}.tar.gz'
-    release = tag = None
-    for candidate in bolt_tags(target):
+    tag, asset = bolt_release(target, f'{prefix}.tar.gz')
+    install_bolt(root, prefix, target, tag, asset)
+    link_bolt(bolt_entry(root, prefix))
+    if bolt_version(exe) != version(target):
+        raise Held(f'installed Pi-Bolt {target}; the launcher does not run it')
+    return target
+
+
+def bolt_release(target, name):
+    """The release tag that has Pi-Bolt `target`, and its checksummed `name` asset."""
+    for tag in bolt_tags(target):
         try:
-            release = fetch_json(f'https://api.github.com/repos/opensec-git/Pi-Bolt/releases/tags/{candidate}')
+            release = fetch_json(f'https://api.github.com/repos/opensec-git/Pi-Bolt/releases/tags/{tag}')
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
             continue
-        tag = candidate
-        break
-    if release is None:
-        raise Held(f'no Pi-Bolt release tagged {" or ".join(bolt_tags(target))}')
-    asset = next((a for a in release['assets'] if a['name'] == name), None)
-    if not asset or not re.fullmatch(r'sha256:[a-f0-9]{64}', asset.get('digest') or ''):
-        raise Held('no checksummed Pi-Bolt archive for this platform')
+        asset = next((a for a in release['assets'] if a['name'] == name), None)
+        if not asset or not re.fullmatch(r'sha256:[a-f0-9]{64}', asset.get('digest') or ''):
+            raise Held('no checksummed Pi-Bolt archive for this platform')
+        return tag, asset
+    raise Held(f'no Pi-Bolt release tagged {" or ".join(bolt_tags(target))}')
+
+
+def install_bolt(root, prefix, target, tag, asset):
+    """Download, verify and unpack Pi-Bolt `target` into ~/.pi-bolt/<prefix>,
+    the installer's layout: the build replaced is kept as <prefix>.previous
+    for `pi-bolt update --rollback`."""
+    shared = root / prefix
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root, prefix='.herdr-stack-') as tmp:
-        archive = Path(tmp) / 'downloads' / name
-        archive.parent.mkdir()
-        url = f'https://github.com/opensec-git/Pi-Bolt/releases/download/{tag}/{name}'
-        hashed = hashlib.sha256()
-        total = 0
-        with urllib.request.urlopen(url, timeout=40) as src, archive.open('xb') as out:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > asset['size']:
-                    raise Held('Pi-Bolt asset exceeded its published size')
-                hashed.update(chunk)
-                out.write(chunk)
-        if total != asset['size'] or 'sha256:' + hashed.hexdigest() != asset['digest']:
-            raise Held('Pi-Bolt archive checksum failed')
-        unpack = Path(tmp) / 'unpack'
-        unpack.mkdir()
-        with tarfile.open(archive, 'r:gz') as tar:
-            for item in tar:
-                rel = PurePosixPath(item.name)
-                if rel.is_absolute() or '..' in rel.parts or not (item.isdir() or item.isfile()):
-                    raise Held('unsupported file in Pi-Bolt archive')
-                path = unpack.joinpath(*rel.parts)
-                if item.isdir():
-                    path.mkdir(parents=True, exist_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with tar.extractfile(item) as src, path.open('xb') as out:
-                        shutil.copyfileobj(src, out)
-                    path.chmod(0o755 if item.mode & 0o111 else 0o644)
+        downloads = Path(tmp) / 'downloads'
+        downloads.mkdir()
+        url = f"https://github.com/opensec-git/Pi-Bolt/releases/download/{tag}/{asset['name']}"
+        archive = download_checked(url, downloads / asset['name'], asset['size'],
+                                   asset['digest'].split(':', 1)[1], 'Pi-Bolt archive', timeout=40)
+        unpack = unpack_tar(archive, Path(tmp) / 'unpack', 'Pi-Bolt archive')
         directory = unpack / prefix if (unpack / prefix).is_dir() else unpack
         if bolt_version(directory / 'pi') != version(target):
             raise Held('downloaded Pi-Bolt version did not match')
-        # The installer's layout: the build replaced is kept for `pi-bolt update --rollback`.
         if shared.exists():
             previous = root / f'{prefix}.previous'
             if previous.exists():
                 shutil.rmtree(previous)
             shared.rename(previous)
         directory.rename(shared)
-    link_bolt(bolt_entry(root, prefix))
-    if bolt_version(exe) != version(target):
-        raise Held(f'installed Pi-Bolt {target}; the launcher does not run it')
-    return target
 
 
 def mise_tools(apply, maintenance):
@@ -840,31 +826,26 @@ def magpie(apply, maintenance, gateway):
     return f'shared gateway reachable on local port {gateway}; credentials unchanged'
 
 
-def companion_download(release, name, directory):
-    asset = next(item for item in release['assets'] if item['name'] == name)
-    digest = asset_digest(release, name)
-    size = asset.get('size')
-    if type(size) is not int or not 0 < size <= 64 * 1024 * 1024:
-        raise Held(f'invalid archive size for {name}')
-    archive = directory / name
-    url = f"https://github.com/king0980692/herdr-tui/releases/download/{release['tag_name']}/{name}"
+def download_checked(url, archive, size, digest, label, timeout):
+    """Download `url` to `archive`, refusing more than `size` bytes, and check
+    it is exactly `size` bytes with SHA-256 `digest` (hex)."""
     hashed = hashlib.sha256()
     total = 0
-    with urllib.request.urlopen(url, timeout=45) as src, archive.open('xb') as out:
+    with urllib.request.urlopen(url, timeout=timeout) as src, archive.open('xb') as out:
         for chunk in iter(lambda: src.read(1024 * 1024), b''):
             total += len(chunk)
             if total > size:
-                raise Held(f'{name} exceeded its published size')
+                raise Held(f'{label} exceeded its published size')
             hashed.update(chunk)
             out.write(chunk)
     if total != size or hashed.hexdigest() != digest:
-        raise Held(f'{name} checksum failed')
+        raise Held(f'{label} checksum failed')
     return archive
 
 
-def companion_archive(release, name, directory):
-    archive = companion_download(release, name, directory)
-    unpack = directory / 'unpack'
+def unpack_tar(archive, unpack, label, limit=None):
+    """Unpack a .tar.gz of plain files and directories into `unpack`, refusing
+    links, absolute or parent paths and, with `limit`, more expanded bytes."""
     unpack.mkdir()
     expanded = 0
     try:
@@ -873,8 +854,8 @@ def companion_archive(release, name, directory):
                 rel = PurePosixPath(item.name)
                 expanded += item.size
                 if (rel.is_absolute() or '..' in rel.parts or not (item.isdir() or item.isfile())
-                        or expanded > 192 * 1024 * 1024):
-                    raise Held(f'unsupported archive entry in {name}')
+                        or (limit is not None and expanded > limit)):
+                    raise Held(f'unsupported archive entry in {label}')
                 path = unpack.joinpath(*rel.parts)
                 if item.isdir():
                     path.mkdir(parents=True, exist_ok=True)
@@ -884,8 +865,23 @@ def companion_archive(release, name, directory):
                         shutil.copyfileobj(src, out)
                     path.chmod(0o755 if item.mode & 0o111 else 0o644)
     except tarfile.TarError as error:
-        raise Held(f'invalid archive: {name}') from error
+        raise Held(f'invalid archive: {label}') from error
     return unpack
+
+
+def companion_download(release, name, directory):
+    asset = next(item for item in release['assets'] if item['name'] == name)
+    digest = asset_digest(release, name)
+    size = asset.get('size')
+    if type(size) is not int or not 0 < size <= 64 * 1024 * 1024:
+        raise Held(f'invalid archive size for {name}')
+    url = f"https://github.com/king0980692/herdr-tui/releases/download/{release['tag_name']}/{name}"
+    return download_checked(url, directory / name, size, digest, name, timeout=45)
+
+
+def companion_archive(release, name, directory):
+    archive = companion_download(release, name, directory)
+    return unpack_tar(archive, directory / 'unpack', name, limit=192 * 1024 * 1024)
 
 
 def core_identity_available(exe):

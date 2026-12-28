@@ -1,7 +1,18 @@
 //! App-owned recovery: attach existing identities off the App thread, then conditionally commit.
 use super::*;
 use crate::{hc::state::TerminalBinding, terminal::TerminalRuntime};
+use serde::Deserialize;
 use std::{collections::HashMap, io, sync::mpsc, time::Instant};
+
+/// How far a woken pane's reattach is along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeRecovery {
+    /// A wake was asked for: the program reports within seconds, so retry
+    /// soon, keeping a little backoff in case the wake fails.
+    Requested,
+    /// hc confirmed the program is back: retry at once, quickly.
+    Confirmed,
+}
 
 struct Pending {
     binding: TerminalBinding,
@@ -126,10 +137,35 @@ impl App {
         queued
     }
 
-    /// A focused pane being woken: retry its attach soon instead of on the
-    /// backoff its earlier "asleep" refusals built up, and never reset it to
-    /// zero so a wake that fails still backs off a little.
-    pub(crate) fn hurry_hc_recovery(&mut self, id: &TerminalId, within: std::time::Duration) {
+    /// hc confirmed this terminal awake: attach its lost viewers now rather
+    /// than on the next timed retry, so the woken agent shows at once.
+    pub(crate) fn reattach_woken_hc(&mut self, binding: &TerminalBinding) {
+        let ids: Vec<TerminalId> = self
+            .state
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| {
+                terminal
+                    .hc_binding
+                    .as_ref()
+                    .and_then(|value| TerminalBinding::deserialize(value).ok())
+                    .is_some_and(|bound| &bound == binding)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            tracing::info!(terminal = %id, "hc woke the terminal; reattaching now");
+            self.hurry_hc_recovery(&id, WakeRecovery::Confirmed);
+        }
+    }
+
+    /// A pane being woken: retry its attach soon instead of on the backoff
+    /// its earlier "asleep" refusals built up.
+    pub(crate) fn hurry_hc_recovery(&mut self, id: &TerminalId, wake: WakeRecovery) {
+        let (within, attempts) = match wake {
+            WakeRecovery::Requested => (std::time::Duration::from_secs(2), 2),
+            WakeRecovery::Confirmed => (std::time::Duration::ZERO, 0),
+        };
         if !self.hc_recovery.pending.contains_key(id) {
             self.queue_hc_recovery(id.clone());
         }
@@ -137,9 +173,7 @@ impl App {
             let soon = Instant::now() + within;
             if pending.task.is_none() && pending.due > soon {
                 pending.due = soon;
-                // hc confirmed the wake (`within` is zero): the program is
-                // back, so retry quickly; otherwise keep a little backoff.
-                pending.attempts = pending.attempts.min(if within.is_zero() { 0 } else { 2 });
+                pending.attempts = pending.attempts.min(attempts);
             }
         }
     }

@@ -172,26 +172,21 @@ pub(super) fn render_collapsed(
                     })
                     .add_modifier(dim),
             );
-            let sleeping =
-                super::sidebar::workspace_sleeping(snapshot, workspace, workspace.agent_status);
+            let (marker, color) = super::sidebar::workspace_icon(
+                snapshot,
+                workspace,
+                workspace.agent_status,
+                config.status_indicators,
+                palette,
+            );
             put_text(
                 buffer,
                 rect.x.saturating_add(number_width),
                 rect.y,
                 rect.width.saturating_sub(number_width),
-                if sleeping {
-                    super::sleep_icon()
-                } else {
-                    status_icon(workspace.agent_status, config.status_indicators)
-                },
+                marker,
                 Style::default()
-                    .fg(if stale {
-                        palette.overlay0
-                    } else if sleeping {
-                        super::sleep_color(palette)
-                    } else {
-                        status_color(workspace.agent_status, palette)
-                    })
+                    .fg(if stale { palette.overlay0 } else { color })
                     .add_modifier(dim),
             );
             hits.workspaces.push(WorkspaceHit {

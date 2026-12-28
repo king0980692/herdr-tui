@@ -73,12 +73,6 @@ pub(crate) struct CoreHost {
     /// The bridge relay's socket once it runs, with the core it runs on:
     /// new programs on that core reach herdr-native through it.
     pub(crate) bridge_socket: Arc<Mutex<Option<BridgeRoute>>>,
-    /// Terminals hc will not let sleep as they are, by address, with the
-    /// program pid and turn it refused: asking again changes nothing.
-    pub(crate) hibernation_refused: Arc<Mutex<std::collections::HashMap<String, (u64, u64)>>>,
-    /// Terminals hc just woke, by address, that the server has not yet
-    /// reattached: their viewers attach at once instead of on a timer.
-    pub(crate) woken: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Where a bridge relay listens, and the core it runs on. The socket path
@@ -252,8 +246,6 @@ impl CoreHost {
                 placements: Mutex::default(),
                 started: Arc::default(),
                 bridge_socket: Arc::default(),
-                hibernation_refused: Arc::default(),
-                woken: Arc::default(),
             },
             send,
         )
@@ -425,8 +417,6 @@ impl CoreHost {
             placements: Mutex::default(),
             started: Arc::default(),
             bridge_socket: Arc::default(),
-            hibernation_refused: Arc::default(),
-            woken: Arc::default(),
         })
     }
     pub(crate) fn block_on<T: Send>(

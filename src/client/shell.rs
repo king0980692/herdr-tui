@@ -241,16 +241,29 @@ fn status_color(
     }
 }
 
+/// The state label a hibernating agent carries, and the word shown for it.
+const SLEEPING: &str = "sleeping";
+
 fn agent_sleeping(agent: &crate::protocol::ClientShellAgent) -> bool {
-    agent.state_labels.iter().any(|(key, _)| key == "sleeping")
+    agent.state_labels.iter().any(|(key, _)| key == SLEEPING)
 }
 
-fn sleep_icon() -> &'static str {
-    crate::ui::SLEEP_ICON
-}
-
-fn sleep_color(palette: &Palette) -> ratatui::style::Color {
-    palette.blue
+/// The marker an agent or workspace row shows for its state, with its color:
+/// the sleep glyph while it hibernates, otherwise its status indicator.
+fn state_marker(
+    status: crate::api::schema::AgentStatus,
+    sleeping: bool,
+    indicators: crate::config::StatusIndicatorStyle,
+    palette: &Palette,
+) -> (&'static str, ratatui::style::Color) {
+    if sleeping {
+        (crate::ui::SLEEP_ICON, palette.blue)
+    } else {
+        (
+            status_icon(status, indicators),
+            status_color(status, palette),
+        )
+    }
 }
 
 fn blit_pane_surface(target: &mut FrameData, source: &FrameData, area: Rect) {

@@ -1432,6 +1432,7 @@ impl AppState {
         match event {
             AppEvent::HcSourceChanged { .. }
             | AppEvent::HcRecoveryReady
+            | AppEvent::HcHibernationAnswered { .. }
             | AppEvent::HcProgramsAppeared { .. }
             | AppEvent::HcLayoutChanged { .. }
             | AppEvent::HcLayoutSynced { .. }

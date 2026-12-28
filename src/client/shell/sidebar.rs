@@ -160,22 +160,19 @@ pub(crate) fn render_collapsed_sidebar(
                 palette.overlay0
             }),
         );
-        let sleeping = super::agent_sleeping(agent);
+        let (marker, color) = super::state_marker(
+            agent.agent_status,
+            super::agent_sleeping(agent),
+            config.status_indicators,
+            palette,
+        );
         put_text(
             buffer,
             rect.x.saturating_add(2),
             rect.y,
             rect.width.saturating_sub(2),
-            if sleeping {
-                super::sleep_icon()
-            } else {
-                status_icon(agent.agent_status, config.status_indicators)
-            },
-            Style::default().fg(if sleeping {
-                super::sleep_color(palette)
-            } else {
-                status_color(agent.agent_status, palette)
-            }),
+            marker,
+            Style::default().fg(color),
         );
         hits.agents.push((rect, pane_id));
     }
@@ -676,7 +673,7 @@ pub(in crate::client::shell) fn displayed_workspace_status(
 
 /// Every agent in the workspace is hibernating, and no grouped member shows a
 /// more urgent state in its place: the row shows the sleeping marker.
-pub(in crate::client::shell) fn workspace_sleeping(
+fn workspace_sleeping(
     snapshot: &ClientShellSnapshot,
     workspace: &ClientShellWorkspace,
     status: crate::api::schema::AgentStatus,
@@ -704,14 +701,12 @@ pub(in crate::client::shell) fn workspace_icon(
     indicators: crate::config::StatusIndicatorStyle,
     palette: &Palette,
 ) -> (&'static str, ratatui::style::Color) {
-    if workspace_sleeping(snapshot, workspace, status) {
-        (super::sleep_icon(), super::sleep_color(palette))
-    } else {
-        (
-            status_icon(status, indicators),
-            status_color(status, palette),
-        )
-    }
+    super::state_marker(
+        status,
+        workspace_sleeping(snapshot, workspace, status),
+        indicators,
+        palette,
+    )
 }
 
 pub(in crate::client::shell) fn workspace_rows(

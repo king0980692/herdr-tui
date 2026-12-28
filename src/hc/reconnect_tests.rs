@@ -5,7 +5,7 @@ use super::{
     runtime_tests::reply,
     tests::{read_frame, test_client},
 };
-use crate::{events::AppEvent, terminal::TerminalFactory};
+use crate::{events::AppEvent, hc::state::TerminalBinding, terminal::TerminalFactory};
 use tokio::io::DuplexStream;
 
 #[tokio::test]
@@ -119,12 +119,22 @@ async fn a_confirmed_wake_retries_the_attach_at_once_without_backoff() {
     // Earlier "asleep" refusals built up a long backoff.
     app.hc_recovery_backoff_for_test(&id, Some(5)).unwrap();
 
-    app.hurry_hc_recovery(&id, Duration::from_secs(2));
+    app.hurry_hc_recovery(&id, crate::app::WakeRecovery::Requested);
     let (_, attempts) = app.hc_recovery_backoff_for_test(&id, None).unwrap();
     assert_eq!(attempts, 2, "an unconfirmed wake keeps a little backoff");
 
     app.hc_recovery_backoff_for_test(&id, Some(5)).unwrap();
-    app.hurry_hc_recovery(&id, Duration::ZERO);
+    // hc's answer names the binding, not the pane.
+    app.reattach_woken_hc(&TerminalBinding {
+        core_id: "core-other".into(),
+        address: "t1".into(),
+    });
+    let (_, attempts) = app.hc_recovery_backoff_for_test(&id, None).unwrap();
+    assert_eq!(attempts, 5, "another core's terminal is left alone");
+    app.reattach_woken_hc(&TerminalBinding {
+        core_id: "core-test".into(),
+        address: "t1".into(),
+    });
     let (due, attempts) = app.hc_recovery_backoff_for_test(&id, None).unwrap();
     assert_eq!(attempts, 0, "a confirmed wake retries quickly");
     assert!(due <= std::time::Instant::now());

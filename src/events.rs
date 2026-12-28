@@ -73,6 +73,16 @@ pub(crate) struct WorktreeReadData {
     pub entries: Vec<crate::worktree::ExistingWorktree>,
 }
 
+/// What hc said to a hibernation request that the idle policy remembers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HibernationAnswer {
+    /// hc woke the program: its lost viewer can attach now.
+    Woke,
+    /// hc will not let this program sleep at this turn, for a reason another
+    /// request at the same turn cannot change.
+    Refused { pid: u64, turn: u64 },
+}
+
 /// An event from a background task to the main loop.
 #[derive(Debug)]
 pub enum AppEvent {
@@ -80,6 +90,11 @@ pub enum AppEvent {
         generation: u64,
     },
     HcRecoveryReady,
+    /// hc answered a hibernation request in a way the idle policy acts on.
+    HcHibernationAnswered {
+        binding: crate::hc::state::TerminalBinding,
+        answer: HibernationAnswer,
+    },
     /// Live programs that appeared on the source's core after this viewer
     /// opened (another viewer or a shell started them).
     // Started only by production startup; fake-core unit tests never subscribe.

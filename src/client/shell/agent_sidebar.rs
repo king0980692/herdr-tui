@@ -413,7 +413,7 @@ pub(super) fn agent_row(
     let sleeping = super::agent_sleeping(agent);
     let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
     let state_text = if sleeping {
-        "sleeping"
+        super::SLEEPING
     } else {
         labels
             .get(status_text(agent.agent_status))
@@ -485,14 +485,8 @@ pub(super) fn render_agent_row(
             .fg(palette.subtext0)
             .add_modifier(Modifier::BOLD)
     };
-    let (icon_text, icon_color) = if row.sleeping {
-        (sleep_icon(), sleep_color(palette))
-    } else {
-        (
-            status_icon(row.status, config.status_indicators),
-            status_color(row.status, palette),
-        )
-    };
+    let (icon_text, icon_color) =
+        state_marker(row.status, row.sleeping, config.status_indicators, palette);
     let status_style = Style::default().fg(icon_color);
     let secondary = Style::default().fg(palette.overlay0);
     let icon = (icon_text, Style::default().fg(icon_color));

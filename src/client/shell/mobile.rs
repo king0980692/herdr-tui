@@ -675,9 +675,15 @@ fn mobile_items(
                 detail.push(tab.label.clone());
             }
             let sleeping = super::agent_sleeping(agent);
+            let (marker, marker_color) = super::state_marker(
+                agent.agent_status,
+                sleeping,
+                config.status_indicators,
+                palette,
+            );
             let status_key = status_text(agent.agent_status);
             detail.push(if sleeping {
-                "sleeping".to_owned()
+                super::SLEEPING.to_owned()
             } else {
                 agent
                     .state_labels
@@ -716,18 +722,12 @@ fn mobile_items(
                     Line::from(vec![
                         Span::styled("  ", Style::default().bg(background)),
                         Span::styled(
-                            if sleeping {
-                                sleep_icon()
-                            } else {
-                                status_icon(agent.agent_status, config.status_indicators)
-                            },
+                            marker,
                             Style::default()
                                 .fg(if endpoint.stale() {
                                     palette.overlay0
-                                } else if sleeping {
-                                    sleep_color(palette)
                                 } else {
-                                    status_color(agent.agent_status, palette)
+                                    marker_color
                                 })
                                 .bg(background)
                                 .add_modifier(dim),

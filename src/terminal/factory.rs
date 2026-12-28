@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     api::schema::TerminalExecution,
-    events::AppEvent,
+    events::{AppEvent, HibernationAnswer},
     hc::{source::Source, state::TerminalBinding, Client},
     layout::PaneId,
     pane::{AgentDetection, PaneLaunchEnv, PaneShellConfig},
@@ -77,6 +77,52 @@ pub(crate) async fn attach_verified_execution(
 /// Holders started by a core without hibernation report no instances; only
 /// programs started after an upgrade can sleep.
 const HOLDER_PREDATES_HIBERNATION: &str = "terminal holder predates hibernation support";
+
+const HIBERNATION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What hc's records say about sleeping a program the idle policy saw.
+enum SleepCheck {
+    /// Still the same idle program: these are `terminal.hibernate`'s params.
+    Ready(Value),
+    /// Something changed since the policy looked; it looks again.
+    Changed(&'static str),
+    /// Its holder can never sleep (see `HOLDER_PREDATES_HIBERNATION`).
+    HolderPredates,
+    /// hc put it to sleep.
+    Slept,
+}
+
+/// Reads the terminal's identity and record and decides whether `pid` at
+/// `turn` may still be put to sleep.
+async fn sleep_check(
+    client: &Client,
+    address: &str,
+    pid: u64,
+    turn: u64,
+) -> io::Result<SleepCheck> {
+    let target = json!({"terminal": address});
+    let identity = client.call("terminal.identity", target.clone()).await?;
+    let record = client.call("terminal.get", target).await?;
+    let changed = if identity["owner_core_id"] != client.hello.core.id
+        || identity["terminal_address"] != address
+    {
+        "identity changed"
+    } else if record["pid"].as_u64() != Some(pid) {
+        "program changed"
+    } else if record["turn"].as_u64() != Some(turn) {
+        "a new turn started"
+    } else if !crate::hc::state::hibernating_app(&record["status"]["app"]) {
+        "agent no longer reports hibernation support"
+    } else if !identity["holder_instance"].is_string() || !identity["program_instance"].is_string()
+    {
+        return Ok(SleepCheck::HolderPredates);
+    } else {
+        return Ok(SleepCheck::Ready(json!({"terminal": address,
+            "holder_instance": identity["holder_instance"],
+            "program_instance": identity["program_instance"]})));
+    };
+    Ok(SleepCheck::Changed(changed))
+}
 
 /// hc's rejections that stay true until the program or its turn changes: a
 /// program that never reported an authenticated resume record. Busy programs
@@ -327,119 +373,108 @@ impl TerminalFactory {
         }))
     }
 
-    pub(crate) fn set_hc_hibernation(
+    /// The client of this factory's core when it owns `binding` and offers `method`.
+    fn hibernation_client(
         &self,
         binding: &TerminalBinding,
-        sleep_candidate: Option<(u64, u64)>,
-        probe: bool,
+        method: &str,
+    ) -> Option<(&CoreHost, Client)> {
+        let Self::Hc(host) = self else { return None };
+        let client = host.client().ok()?;
+        (client.hello.core.id == binding.core_id && client.hello.methods.contains(method))
+            .then_some((host, client))
+    }
+
+    /// Asks hc to put one of this core's idle programs to sleep, if it is still
+    /// the program (`pid`) at the turn the idle policy saw. A refusal that
+    /// stays true until the program or turn changes comes back as
+    /// `HcHibernationAnswered`, so the policy stops asking.
+    pub(crate) fn hibernate_hc_terminal(
+        &self,
+        binding: &TerminalBinding,
+        pid: u64,
+        turn: u64,
+        events: tokio::sync::mpsc::Sender<AppEvent>,
     ) {
-        let Self::Hc(host) = self else { return };
-        let Ok(client) = host.client() else { return };
-        let method = if sleep_candidate.is_some() {
-            "terminal.hibernate"
-        } else {
-            "terminal.wake"
-        };
-        if client.hello.core.id != binding.core_id || !client.hello.methods.contains(method) {
+        let Some((host, client)) = self.hibernation_client(binding, "terminal.hibernate") else {
             return;
-        }
-        let address = binding.address.clone();
-        let refused = Arc::clone(&host.hibernation_refused);
-        let woken = Arc::clone(&host.woken);
+        };
+        let binding = binding.clone();
         host.executor.spawn(async move {
-            let target = json!({"terminal": address});
-            let refuse = |reason: &str| {
-                let Some(candidate) = sleep_candidate else { return };
-                tracing::info!(%address, reason, "hc will not hibernate this terminal until its program or turn changes");
-                if let Ok(mut refused) = refused.lock() {
-                    refused.insert(address.clone(), candidate);
+            let address = binding.address.as_str();
+            let request = async {
+                match sleep_check(&client, address, pid, turn).await? {
+                    SleepCheck::Ready(params) => client.call("terminal.hibernate", params).await.map(|_| SleepCheck::Slept),
+                    other => Ok(other),
                 }
             };
-            let request = async {
-                let params = if let Some((pid, turn)) = sleep_candidate {
-                    let identity = client.call("terminal.identity", target.clone()).await?;
-                    let record = client.call("terminal.get", target.clone()).await?;
-                    let skip = if identity["owner_core_id"] != client.hello.core.id
-                        || identity["terminal_address"] != address
-                    {
-                        Some("identity changed")
-                    } else if record["pid"].as_u64() != Some(pid) {
-                        Some("program changed")
-                    } else if record["turn"].as_u64() != Some(turn) {
-                        Some("a new turn started")
-                    } else if !crate::hc::state::hibernating_app(&record["status"]["app"]) {
-                        Some("agent no longer reports hibernation support")
-                    } else if !identity["holder_instance"].is_string()
-                        || !identity["program_instance"].is_string()
-                    {
-                        Some(HOLDER_PREDATES_HIBERNATION)
-                    } else {
-                        None
-                    };
-                    if skip == Some(HOLDER_PREDATES_HIBERNATION) {
-                        refuse(HOLDER_PREDATES_HIBERNATION);
-                        return Ok(false);
-                    }
-                    if let Some(reason) = skip {
-                        tracing::info!(%address, reason, "hc terminal hibernation skipped");
-                        return Ok(false);
-                    }
-                    json!({"terminal": address,
-                        "holder_instance": identity["holder_instance"],
-                        "program_instance": identity["program_instance"]})
-                } else {
-                    if probe && client.call("terminal.get", target.clone()).await?["reason"] != "hibernated" {
-                        return Ok(false);
-                    }
-                    target
-                };
-                client.call(method, params).await.map(|_| true)
-            };
-            match tokio::time::timeout(Duration::from_secs(20), request).await {
-                Ok(Ok(false)) => {}
-                Ok(Ok(true)) => {
-                    tracing::info!(%address, method, "hc terminal hibernation request completed");
-                    if sleep_candidate.is_none() {
-                        if let Ok(mut woken) = woken.lock() {
-                            woken.insert(address.clone());
-                        }
-                    }
+            let refusal = match tokio::time::timeout(HIBERNATION_TIMEOUT, request).await {
+                Ok(Ok(SleepCheck::HolderPredates)) => Some(HOLDER_PREDATES_HIBERNATION),
+                Ok(Ok(SleepCheck::Changed(reason))) => {
+                    tracing::info!(%address, reason, "hc terminal hibernation skipped");
+                    None
+                }
+                Ok(Ok(_)) => {
+                    tracing::info!(%address, "hc terminal hibernation request completed");
+                    None
                 }
                 Ok(Err(error)) if hibernation_refused_for_good(&error.to_string()) => {
-                    refuse("no live authenticated resume owner");
+                    Some("no live authenticated resume owner")
                 }
-                Ok(Err(error)) => tracing::warn!(%error, %address, method, "hc terminal hibernation request failed"),
-                Err(_) => tracing::warn!(%address, method, "hc terminal hibernation request timed out"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, %address, "hc terminal hibernation request failed");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(%address, "hc terminal hibernation request timed out");
+                    None
+                }
+            };
+            if let Some(reason) = refusal {
+                tracing::info!(%address, reason, "hc will not hibernate this terminal until its program or turn changes");
+                let answer = HibernationAnswer::Refused { pid, turn };
+                let _ = events.send(AppEvent::HcHibernationAnswered { binding, answer }).await;
             }
         });
     }
 
-    /// Takes the addresses of terminals hc woke since the last call.
-    pub(crate) fn take_hc_woken(&self) -> std::collections::HashSet<String> {
-        let Self::Hc(host) = self else {
-            return Default::default();
+    /// Asks hc to wake one of this core's sleeping programs. With `probe`
+    /// (this app lost track of its viewer) only when hc still holds it asleep.
+    /// A wake hc confirms comes back as `HcHibernationAnswered`.
+    pub(crate) fn wake_hc_terminal(
+        &self,
+        binding: &TerminalBinding,
+        probe: bool,
+        events: tokio::sync::mpsc::Sender<AppEvent>,
+    ) {
+        let Some((host, client)) = self.hibernation_client(binding, "terminal.wake") else {
+            return;
         };
-        host.woken
-            .lock()
-            .map(|mut woken| std::mem::take(&mut *woken))
-            .unwrap_or_default()
-    }
-
-    /// Whether hc already refused to let this terminal's program sleep at
-    /// this turn for a reason another request at the same turn cannot change.
-    pub(crate) fn hc_hibernation_refused(&self, address: &str, pid: u64, turn: u64) -> bool {
-        let Self::Hc(host) = self else { return false };
-        let Ok(mut refused) = host.hibernation_refused.lock() else {
-            return false;
-        };
-        match refused.get(address) {
-            Some(&candidate) if candidate == (pid, turn) => true,
-            Some(_) => {
-                refused.remove(address);
-                false
+        let binding = binding.clone();
+        host.executor.spawn(async move {
+            let address = binding.address.as_str();
+            let target = json!({"terminal": address});
+            let request = async {
+                if probe
+                    && client.call("terminal.get", target.clone()).await?["reason"] != "hibernated"
+                {
+                    return Ok(false);
+                }
+                client.call("terminal.wake", target).await.map(|_| true)
+            };
+            match tokio::time::timeout(HIBERNATION_TIMEOUT, request).await {
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => {
+                    tracing::info!(%address, "hc terminal wake completed");
+                    let answer = HibernationAnswer::Woke;
+                    let _ = events
+                        .send(AppEvent::HcHibernationAnswered { binding, answer })
+                        .await;
+                }
+                Ok(Err(error)) => tracing::warn!(%error, %address, "hc terminal wake failed"),
+                Err(_) => tracing::warn!(%address, "hc terminal wake timed out"),
             }
-            None => false,
-        }
+        });
     }
 
     /// Pins one of this core's terminals (hc's own pin, `herdr.pinned`, which
@@ -1503,26 +1538,6 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn a_refused_terminal_is_asked_again_once_its_program_or_turn_changes() {
-        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
-        let _guard = runtime.enter();
-        let (factory, _send) = TerminalFactory::test_source(None);
-        let TerminalFactory::Hc(host) = &factory else {
-            panic!("hc factory");
-        };
-        host.hibernation_refused
-            .lock()
-            .expect("refusals")
-            .insert("t1".into(), (7, 3));
-        assert!(factory.hc_hibernation_refused("t1", 7, 3));
-        assert!(!factory.hc_hibernation_refused("t2", 7, 3));
-        assert!(!factory.hc_hibernation_refused("t1", 7, 4));
-        assert!(
-            !factory.hc_hibernation_refused("t1", 7, 3),
-            "a new turn forgets the refusal"
-        );
-    }
     #[test]
     fn hc_saved_executor_startup_failure_never_becomes_a_local_factory() {
         let result = TerminalFactory::connect_saved("saved-profile".into(), |source| {

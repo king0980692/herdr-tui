@@ -10,7 +10,7 @@ use super::{actions::PaneStateUpdate, App};
 use crate::{events::AppEvent, hc::state::RuntimeSnapshot, terminal::TerminalId};
 pub(crate) use agent_session::HcAgentSessions;
 pub(crate) use layout_sync::LayoutSync;
-pub(crate) use reconnect::Recovery;
+pub(crate) use reconnect::{Recovery, WakeRecovery};
 pub(crate) use seen_turns::SeenTurns;
 pub(crate) use shared_tokens::SharedTokens;
 use std::sync::Arc;

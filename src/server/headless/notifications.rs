@@ -302,6 +302,10 @@ impl HeadlessServer {
         if self.host_shutdown_requested() {
             return false;
         }
+        if let AppEvent::HcHibernationAnswered { binding, answer } = ev {
+            self.note_hibernation_answer(binding, answer);
+            return false;
+        }
         // An hc pane's bells and clipboard writes come together: each is
         // forwarded like a local pane's (the app alone would drop them).
         if let AppEvent::HcTerminalEffects {

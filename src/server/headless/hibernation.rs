@@ -4,7 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{hc::state::RuntimeSnapshot, terminal::TerminalId};
+use serde::Deserialize;
+
+use crate::{
+    app::WakeRecovery,
+    events::HibernationAnswer,
+    hc::state::{RuntimeSnapshot, TerminalBinding},
+    terminal::TerminalId,
+};
 
 use super::HeadlessServer;
 
@@ -15,6 +22,27 @@ pub(super) struct Hibernation {
     next_wake_attempt: HashMap<TerminalId, Instant>,
     /// Rate limit for idle-timer diagnostics: at most one line per terminal a minute.
     logged: HashMap<TerminalId, Instant>,
+    /// Terminals hc will not let sleep as they are, by address, with the
+    /// program pid and turn it refused: asking again changes nothing.
+    refused: HashMap<String, (u64, u64)>,
+}
+
+/// Whether hc refused this program at this turn for good; a refusal for an
+/// earlier program or turn is forgotten.
+fn still_refused(
+    refused: &mut HashMap<String, (u64, u64)>,
+    address: &str,
+    pid: u64,
+    turn: u64,
+) -> bool {
+    match refused.get(address) {
+        Some(&seen) if seen == (pid, turn) => true,
+        Some(_) => {
+            refused.remove(address);
+            false
+        }
+        None => false,
+    }
 }
 
 struct IdleCandidate {
@@ -93,40 +121,25 @@ impl HeadlessServer {
         }
     }
 
-    /// hc confirmed these terminals awake: attach their lost viewers now,
-    /// rather than on the next timed retry, so the woken agent shows at once.
-    fn reattach_woken(&mut self) {
-        let woken = self.app.terminal_factory.take_hc_woken();
-        if woken.is_empty() {
-            return;
-        }
-        let ids: Vec<TerminalId> = self
-            .app
-            .state
-            .terminals
-            .iter()
-            .filter(|(_, terminal)| {
-                !terminal
-                    .hc_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.connected && s.attached)
-                    && terminal
-                        .hc_binding
-                        .as_ref()
-                        .and_then(|binding| binding.get("address"))
-                        .and_then(|address| address.as_str())
-                        .is_some_and(|address| woken.contains(address))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            tracing::info!(terminal = %id, "hc woke the terminal; reattaching now");
-            self.app.hurry_hc_recovery(&id, Duration::ZERO);
+    /// hc's answer to a request this policy sent: a confirmed wake attaches
+    /// the lost viewer now, rather than on the next timed retry; a lasting
+    /// refusal stops the requests until the program or its turn changes.
+    pub(super) fn note_hibernation_answer(
+        &mut self,
+        binding: TerminalBinding,
+        answer: HibernationAnswer,
+    ) {
+        match answer {
+            HibernationAnswer::Refused { pid, turn } => {
+                self.hibernation
+                    .refused
+                    .insert(binding.address, (pid, turn));
+            }
+            HibernationAnswer::Woke => self.app.reattach_woken_hc(&binding),
         }
     }
 
     pub(super) fn tick_hibernation(&mut self, now: Instant) {
-        self.reattach_woken();
         if self.hibernation.next_check.is_some_and(|next| now < next) {
             return;
         }
@@ -160,17 +173,19 @@ impl HeadlessServer {
             }))
             .cloned()
             .collect();
+        self.wake_focused(&focused, now);
+        self.sleep_idle(&focused, now);
+    }
+
+    /// Wakes the focused terminals hc holds asleep, at most every 30 seconds each.
+    fn wake_focused(&mut self, focused: &HashSet<TerminalId>, now: Instant) {
         let terminals = &self.app.state.terminals;
-        let reads: HashSet<_> = self
-            .pending_alt_screen_reads
-            .iter()
-            .map(|read| &read.terminal_id)
-            .collect();
+        let factory = &self.app.terminal_factory;
         self.hibernation
             .next_wake_attempt
             .retain(|id, _| focused.contains(id));
         let mut waking = Vec::new();
-        for id in &focused {
+        for id in focused {
             let Some(terminal) = terminals
                 .get(id)
                 .filter(|terminal| terminal.hc_viewer_execution.is_none())
@@ -194,7 +209,7 @@ impl HeadlessServer {
                     let Some(binding) = terminal
                         .hc_binding
                         .as_ref()
-                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                        .and_then(|value| TerminalBinding::deserialize(value).ok())
                     else {
                         continue;
                     };
@@ -212,15 +227,24 @@ impl HeadlessServer {
                 .or_insert(now);
             if now >= *next {
                 *next = now + Duration::from_secs(30);
-                factory.set_hc_hibernation(&binding, None, probe);
+                factory.wake_hc_terminal(&binding, probe, self.app.event_tx.clone());
             }
         }
         // The woken program reports within seconds; reattach right after it.
         for id in waking {
-            self.app.hurry_hc_recovery(&id, Duration::from_secs(2));
+            self.app.hurry_hc_recovery(&id, WakeRecovery::Requested);
         }
+    }
+
+    /// Puts terminals idle past their agent's timeout to sleep.
+    fn sleep_idle(&mut self, focused: &HashSet<TerminalId>, now: Instant) {
         let terminals = &self.app.state.terminals;
         let factory = &self.app.terminal_factory;
+        let reads: HashSet<_> = self
+            .pending_alt_screen_reads
+            .iter()
+            .map(|read| &read.terminal_id)
+            .collect();
 
         let (pi_minutes, claude_minutes) = (
             self.app.pi_hibernate_after_minutes,
@@ -286,12 +310,22 @@ impl HeadlessServer {
                         turn,
                     });
             if let (Some(pid), Some(turn)) = (pid, turn) {
-                if factory.hc_hibernation_refused(&snapshot.binding.address, pid, turn) {
+                if still_refused(
+                    &mut self.hibernation.refused,
+                    &snapshot.binding.address,
+                    pid,
+                    turn,
+                ) {
                     continue;
                 }
                 if candidate.due(now, Some(pid), Some(turn), timeout) {
                     tracing::info!(terminal = %id, address = %snapshot.binding.address, "hibernation requested");
-                    factory.set_hc_hibernation(&snapshot.binding, Some((pid, turn)), false);
+                    factory.hibernate_hc_terminal(
+                        &snapshot.binding,
+                        pid,
+                        turn,
+                        self.app.event_tx.clone(),
+                    );
                 }
             } else {
                 log(
@@ -307,6 +341,18 @@ impl HeadlessServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_terminal_is_asked_again_once_its_program_or_turn_changes() {
+        let mut refused = HashMap::from([("t1".to_owned(), (7, 3))]);
+        assert!(still_refused(&mut refused, "t1", 7, 3));
+        assert!(!still_refused(&mut refused, "t2", 7, 3));
+        assert!(!still_refused(&mut refused, "t1", 7, 4));
+        assert!(
+            !still_refused(&mut refused, "t1", 7, 3),
+            "a new turn forgets the refusal"
+        );
+    }
 
     #[test]
     fn new_turn_or_process_restarts_the_idle_timeout() {
