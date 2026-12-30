@@ -521,6 +521,113 @@ class StackSync(unittest.TestCase):
             with patch.multiple(stack, CONFIG=root, git=pinned):
                 self.assertIn('0.13.0 from the shared mise config', stack.neovim(True))
 
+    def test_machine_ids_and_shared_tool_names(self):
+        self.assertEqual(stack.machine_id('Leonmbairm4.local'), 'leonmbairm4')
+        self.assertEqual(stack.machine_id('Leon_mb_air'), 'leon-mb-air')
+        self.assertEqual(stack.machine_id('--odd__name--.lan'), 'odd-name')
+        config = '[plugins]\nnnn = "https://x"\n[tools] # shared\nbat = "latest"\n"npm:pyright" = "1"\n"github:a/b" = { version = "1" }\n# zig = "0"\n[settings]\nx = 1\n'
+        self.assertEqual(stack.shared_tools(config), ['bat', 'npm:pyright', 'github:a/b'])
+
+    def test_machine_skip_lists_are_read_per_machine(self):
+        machines = '# note\n[machines.aa]\nlabel = "a"\ndisable = ["ffmpeg", "github:q/m"]\n\n[machines.bb]\nlabel = "b"\ndisable = []\n[machines.cc]\nlabel = "c"\n'
+        self.assertEqual(stack.machine_disabled(machines, 'aa'), ['ffmpeg', 'github:q/m'])
+        self.assertEqual(stack.machine_disabled(machines, 'bb'), [])
+        self.assertEqual(stack.machine_disabled(machines, 'cc'), [])
+        self.assertIsNone(stack.machine_disabled(machines, 'a'))
+        with self.assertRaises(stack.Held):
+            stack.machine_disabled('[machines.aa]\ndisable = [1, oops]\n', 'aa')
+
+    def test_local_overrides_keep_every_other_line(self):
+        self.assertEqual(stack.with_disabled('', ['b', 'a']), '# Host-specific differences from the shared mise config.\n[settings]\ndisable_tools = ["a", "b"]\n')
+        mine = '# mine\n[settings]\nexperimental = true\ndisable_tools = ["old"] # was\n[env]\nX = "1"\n'
+        self.assertEqual(stack.with_disabled(mine, []), '# mine\n[settings]\nexperimental = true\ndisable_tools = []\n[env]\nX = "1"\n')
+        self.assertEqual(stack.with_disabled('[settings]\njobs = 2\n', ['a']), '[settings]\ndisable_tools = ["a"]\njobs = 2\n')
+        self.assertEqual(stack.with_disabled('[env]\nX = "1"\n', ['a']), '[env]\nX = "1"\n[settings]\ndisable_tools = ["a"]\n')
+        self.assertEqual(stack.local_disabled(mine), ['old'])
+        with self.assertRaises(stack.Held):
+            stack.with_disabled('[settings]\ndisable_tools = [\n  "a",\n]\n', [])
+
+    def mise_host(self, root):
+        home = Path(root)
+        config = home / '.config'
+        (config / 'mise').mkdir(parents=True)
+        (home / 'bin').mkdir()
+        (config / 'mise/config.toml').write_text('[tools]\nbat = "latest"\nffmpeg = "latest"\nbtop = "latest"\n')
+        return home, config
+
+    def test_mise_tools_applies_the_skip_list_installs_and_reports(self):
+        listed = {
+            'bat': [{'version': '0.1', 'installed': True}, {'version': '0.2', 'requested_version': 'latest', 'installed': True, 'source': {'path': 'x'}}],
+            'ffmpeg': [{'version': '7', 'requested_version': 'latest', 'installed': False, 'source': {'path': 'x'}}],
+            'stray': [{'version': '1', 'installed': True}],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            home, config = self.mise_host(root)
+            (config / 'mise/machines.toml').write_text('[machines.box]\nlabel = "b"\ndisable = ["btop"]\n')
+            calls = []
+
+            def run(*argv, **_):
+                calls.append([str(a) for a in argv][1:])
+                return json.dumps(listed).encode() if 'ls' in argv else b''
+
+            with patch.multiple(stack, HOME=home, CONFIG=config, STATE=home / 'state', BIN=home / 'bin', run=run), \
+                    patch.object(stack.platform, 'node', return_value='Box.local'), \
+                    patch.object(stack.shutil, 'disk_usage', return_value=type('D', (), {'free': 99 * 1024**3})()):
+                # Outside the maintenance window nothing is installed, but the
+                # skip list and the report still land.
+                self.assertEqual(stack.mise_tools(True, False), 'pending mise install (maintenance window); 1 skipped on this machine')
+                self.assertEqual(stack.local_disabled((config / 'mise/config.local.toml').read_text()), ['btop'])
+                self.assertFalse(any('install' in call for call in calls))
+                report = json.loads((config / 'mise/status/box.json').read_text())
+                self.assertEqual(report['known'], ['bat', 'btop', 'ffmpeg'])
+                self.assertEqual(report['disabled'], ['btop'])
+                self.assertEqual(report['tools'], {
+                    'bat': {'requested': 'latest', 'version': '0.2', 'installed': True},
+                    'ffmpeg': {'requested': 'latest', 'version': '7', 'installed': False},
+                })
+                self.assertEqual(stack.mise_tools(True, True), 'shared tool list applied; 1 skipped on this machine')
+                self.assertIn(['-C', str(home), 'install', '--jobs', '2'], calls)
+                # The machine stops skipping btop: that one tool is installed
+                # right away, with no maintenance window.
+                calls.clear()
+                (config / 'mise/machines.toml').write_text('[machines.box]\nlabel = "b"\ndisable = []\n')
+                self.assertEqual(stack.mise_tools(True, False), 'shared tool list applied')
+                self.assertIn(['-C', str(home), 'install', '--jobs', '2', 'btop'], calls)
+                self.assertEqual(stack.local_disabled((config / 'mise/config.local.toml').read_text()), [])
+                # A changed shared list waits for the window again.
+                (config / 'mise/config.toml').write_text('[tools]\nbat = "latest"\nzig = "latest"\n')
+                self.assertEqual(stack.mise_tools(True, False), 'pending mise install (maintenance window)')
+                # A dry run changes nothing.
+                (config / 'mise/machines.toml').write_text('[machines.box]\ndisable = ["zig"]\n')
+                before = (config / 'mise/status/box.json').read_text()
+                self.assertEqual(stack.mise_tools(False, False), 'pending mise install; 1 skipped on this machine')
+                self.assertEqual(stack.local_disabled((config / 'mise/config.local.toml').read_text()), [])
+                self.assertEqual((config / 'mise/status/box.json').read_text(), before)
+
+    def test_a_machine_missing_from_the_machine_file_keeps_its_own_choices(self):
+        with tempfile.TemporaryDirectory() as root:
+            home, config = self.mise_host(root)
+            local = '# mine\n[settings]\ndisable_tools = ["ffmpeg"]\n'
+            (config / 'mise/config.local.toml').write_text(local)
+            (config / 'mise/machines.toml').write_text('[machines.other]\ndisable = ["bat"]\n')
+            with patch.multiple(stack, HOME=home, CONFIG=config, STATE=home / 'state', BIN=home / 'bin', run=lambda *a, **k: b'{}'), \
+                    patch.object(stack.platform, 'node', return_value='box'):
+                self.assertEqual(stack.mise_tools(True, False), 'pending mise install (maintenance window); 1 skipped on this machine')
+                self.assertEqual((config / 'mise/config.local.toml').read_text(), local)
+                self.assertEqual(json.loads((config / 'mise/status/box.json').read_text())['disabled'], ['ffmpeg'])
+
+    def test_an_unchanged_report_is_rewritten_only_when_it_grows_old(self):
+        with tempfile.TemporaryDirectory() as root:
+            home, config = self.mise_host(root)
+            with patch.multiple(stack, HOME=home, CONFIG=config, BIN=home / 'bin', run=lambda *a, **k: b'{}'):
+                path = config / 'mise/status/box.json'
+                self.assertTrue(stack.mise_report('box', '[tools]\nbat = "1"\n', [], now=1000))
+                self.assertFalse(stack.mise_report('box', '[tools]\nbat = "1"\n', [], now=2000))
+                self.assertEqual(json.loads(path.read_text())['reported_at'], 1000)
+                self.assertFalse(stack.mise_report('box', '[tools]\nbat = "1"\n', [], now=1000 + 6 * 3600))
+                self.assertEqual(json.loads(path.read_text())['reported_at'], 1000 + 6 * 3600)
+                self.assertTrue(stack.mise_report('box', '[tools]\nbat = "1"\n', ['bat'], now=30000))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -786,22 +786,171 @@ def install_bolt(root, prefix, target, tag, asset):
         directory.rename(shared)
 
 
+def machine_id(hostname=None):
+    """This machine's name in the shared mise files: the short hostname,
+    lowercased, anything outside [a-z0-9] folded to '-'. The sidebar's Tools
+    view derives the same id."""
+    short = (platform.node() if hostname is None else hostname).split('.')[0]
+    return re.sub(r'[^a-z0-9]+', '-', short.lower()).strip('-')
+
+
+def shared_tools(text):
+    """The tool names in a mise config's [tools] table, in file order."""
+    tools, table = [], None
+    for line in text.splitlines():
+        header = re.match(r'\s*\[([^\]]+)\]\s*(#.*)?$', line)
+        if header:
+            table = header.group(1).strip()
+        elif table == 'tools':
+            entry = re.match(r'\s*(?:"([^"]+)"|([A-Za-z0-9_.:/@-]+))\s*=', line)
+            if entry:
+                tools.append(entry.group(1) or entry.group(2))
+    return tools
+
+
+def string_array(body):
+    """A one-line TOML array of basic strings, which is also JSON."""
+    try:
+        values = json.loads('[' + re.sub(r',\s*$', '', body.strip()) + ']')
+    except ValueError:
+        raise Held('unreadable tool list in the machine files')
+    if not all(isinstance(value, str) for value in values):
+        raise Held('unreadable tool list in the machine files')
+    return values
+
+
+def machine_disabled(text, machine):
+    """The tools machines.toml tells `machine` to skip, or None when the file
+    has no entry for it (its local choices then stand)."""
+    section = re.search(r'(?ms)^\[machines\.' + re.escape(machine) + r'\]\s*$(.*?)(?=^\[|\Z)', text)
+    if not section:
+        return None
+    entry = re.search(r'(?m)^\s*disable\s*=\s*\[(.*)\]\s*(#.*)?$', section.group(1))
+    return sorted(set(string_array(entry.group(1)))) if entry else []
+
+
+def local_disabled(text):
+    """The tools a config.local.toml already disables."""
+    entry = re.search(r'(?m)^\s*disable_tools\s*=\s*\[(.*)\]\s*(#.*)?$', text)
+    return sorted(set(string_array(entry.group(1)))) if entry else []
+
+
+def with_disabled(text, disabled):
+    """config.local.toml with its disable_tools line set to `disabled`; every
+    other line is kept."""
+    line = 'disable_tools = ' + json.dumps(sorted(disabled))
+    lines = text.splitlines()
+    for index, old in enumerate(lines):
+        if re.match(r'\s*disable_tools\s*=', old):
+            if not re.match(r'\s*disable_tools\s*=\s*\[.*\]\s*(#.*)?$', old):
+                raise Held('config.local.toml spreads disable_tools over several lines')
+            lines[index] = line
+            break
+    else:
+        for index, old in enumerate(lines):
+            if re.match(r'\s*\[settings\]\s*(#.*)?$', old):
+                lines.insert(index + 1, line)
+                break
+        else:
+            if not lines:
+                lines = ['# Host-specific differences from the shared mise config.']
+            lines += ['[settings]', line]
+    return '\n'.join(lines) + '\n'
+
+
+def share_config():
+    """Exchange the shared files with the other machines now. Best effort:
+    an unreachable hub only delays the exchange."""
+    script = BIN / 'herdr-config-sync'
+    if not script.is_file():
+        return
+    try:
+        run('/usr/bin/python3', '-I', script, 'sync', timeout=90)
+    except (Held, subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def mise_report(machine, config_text, disabled, now=None):
+    """Publish what this machine has of the shared tool list, for the Tools
+    view on every machine. True when the report's content changed."""
+    listed = json.loads(run(BIN / 'mise', '-C', HOME, 'ls', '--json', timeout=60))
+    known = shared_tools(config_text)
+    tools = {}
+    for name in known:
+        wanted = next((e for e in listed.get(name) or [] if isinstance(e, dict) and e.get('source')), None)
+        if wanted:
+            tools[name] = {'requested': wanted.get('requested_version'), 'version': wanted.get('version'), 'installed': bool(wanted.get('installed'))}
+    body = {'known': sorted(known), 'disabled': sorted(disabled), 'tools': tools}
+    path = CONFIG / 'mise/status' / (machine + '.json')
+    now = int(time.time() if now is None else now)
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    old_time = old.pop('reported_at', 0) if isinstance(old, dict) else 0
+    changed = old != body
+    # An unchanged report is still refreshed now and then, so the view can
+    # tell a quiet machine from one that stopped reporting.
+    if changed or not isinstance(old_time, int) or now - old_time >= 6 * 3600:
+        publish(path, (json.dumps({'reported_at': now, **body}, indent=1, sort_keys=True) + '\n').encode(), 0o644)
+    return changed
+
+
 def mise_tools(apply, maintenance):
-    state = STATE / 'mise-installed.sha'
+    """Install the shared tool list minus what machines.toml tells this
+    machine to skip, and report the result. The shared files travel with
+    herdr-config-sync, so the copy on disk is the one to apply."""
+    machine = machine_id()
+    if not machine:
+        raise Held('this machine has no hostname to file its tools under')
+    if apply:
+        share_config()
     source = CONFIG / 'mise/config.toml'
-    payload = git('show', 'origin/main:mise/config.toml')
-    if source.read_bytes() != payload:
-        raise Held('local changes in the shared mise config; preserve them first')
-    key = hashlib.sha256(payload).hexdigest()
-    if state.is_file() and state.read_text().strip() == key:
-        return 'shared tool list applied'
-    if not apply or not maintenance:
-        return 'pending mise install (maintenance window)'
-    if shutil.disk_usage(HOME).free < 12 * 1024**3:
-        raise Held('less than 12 GiB free; shared tool install skipped')
-    run(BIN / 'mise', '-C', HOME, 'install', '--jobs', '2', timeout=1200)
-    publish(state, (key + '\n').encode())
-    return 'shared tool list applied'
+    payload = source.read_bytes()
+    text = payload.decode(errors='replace')
+    local = CONFIG / 'mise/config.local.toml'
+    current = local_disabled(local.read_text(errors='replace')) if local.is_file() else []
+    machines = CONFIG / 'mise/machines.toml'
+    disabled = machine_disabled(machines.read_text(errors='replace'), machine) if machines.is_file() else None
+    if disabled is None:
+        disabled = current
+    elif apply and disabled != current:
+        publish(local, with_disabled(local.read_text(errors='replace') if local.is_file() else '', disabled).encode(), 0o644)
+    config_key = hashlib.sha256(payload).hexdigest()
+    state = STATE / 'mise-installed.json'
+    try:
+        applied = json.loads(state.read_text())
+    except (OSError, ValueError):
+        applied = {}
+    if not isinstance(applied, dict):
+        applied = {}
+    target = {'config': config_key, 'disabled': disabled}
+    if applied == target:
+        detail = 'shared tool list applied'
+    elif not apply:
+        detail = 'pending mise install'
+    elif maintenance:
+        if shutil.disk_usage(HOME).free < 12 * 1024**3:
+            raise Held('less than 12 GiB free; shared tool install skipped')
+        run(BIN / 'mise', '-C', HOME, 'install', '--jobs', '2', timeout=1200)
+        publish(state, (json.dumps(target) + '\n').encode())
+        detail = 'shared tool list applied'
+    elif applied.get('config') == config_key and isinstance(applied.get('disabled'), list):
+        # Only this machine's skip list moved: a tool it stopped skipping is
+        # one small install, which need not wait for the maintenance window.
+        known = shared_tools(text)
+        back = [tool for tool in applied['disabled'] if tool not in disabled and tool in known]
+        if back:
+            run(BIN / 'mise', '-C', HOME, 'install', '--jobs', '2', *back, timeout=900)
+        publish(state, (json.dumps(target) + '\n').encode())
+        detail = 'shared tool list applied'
+    else:
+        detail = 'pending mise install (maintenance window)'
+    if apply and mise_report(machine, text, disabled):
+        share_config()
+    if disabled:
+        detail += f'; {len(disabled)} skipped on this machine'
+    return detail
 
 
 def magpie(apply, maintenance, gateway):
@@ -1105,6 +1254,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true', help='apply updates, including Herdr presentation server restarts')
     parser.add_argument('--maintenance', action='store_true', help='also allow central Magpie and full mise maintenance now (requires --apply)')
+    parser.add_argument('--mise-now', action='store_true', help='only apply the shared mise tool list and this machine\'s skip list, now')
     parser.add_argument('--install-timer', action='store_true', help='register this installed script as a per-user scheduled service')
     parser.add_argument('--status', action='store_true', help='print the last saved result')
     parser.add_argument('--bootstrap-pi-bolt', action='store_true', help='install Pi-Bolt if missing on this host')
@@ -1125,7 +1275,15 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if args.mise_now:
+                parser.exit(1, 'a sync is already running; try again shortly\n')
             print('herdr-stack-sync: already running')
+            return
+        if args.mise_now:
+            try:
+                print('mise-tools: ok — ' + mise_tools(True, True), flush=True)
+            except (Held, subprocess.TimeoutExpired, OSError, ValueError) as error:
+                parser.exit(1, (str(error) if isinstance(error, Held) else type(error).__name__) + '\n')
             return
         now = dt.datetime.now().astimezone()
         maintenance = args.maintenance or now.hour == 4
@@ -1186,7 +1344,7 @@ def main():
             'codex': lambda: harness(verified_apply(), 'codex', pins['codex'], [mise, '-C', HOME, 'install', 'aqua:openai/codex@' + pins['codex']], local_only=False),
             'pi-bolt': lambda: tracked('pi-bolt', lambda t: bolt(verified_apply(), t, args.bootstrap_pi_bolt)),
             'claude': lambda: tracked('claude', lambda t: harness(verified_apply(), 'claude', t, [claude, 'install', t])),
-            'mise-tools': lambda: mise_tools(args.apply, maintenance) if result['components']['dotfiles']['state'] == 'ok' else 'dotfiles held; tool install skipped',
+            'mise-tools': lambda: mise_tools(args.apply, maintenance),
             'magpie': lambda: magpie(args.apply, maintenance, args.gateway),
             'stack-sync': lambda: updater(release, args.apply) if release_error is None else 'release verification held',
         }
