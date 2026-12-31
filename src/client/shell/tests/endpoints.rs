@@ -3106,3 +3106,81 @@ fn only_a_view_of_another_machine_that_sends_files_takes_file_drops() {
         "Sending big.bin"
     );
 }
+
+#[test]
+fn a_shared_machine_hc_cannot_reach_is_not_shown_online() {
+    let (mut state, _ssh) = state_with_remote();
+    let catalog = |machine_state: &str| {
+        crate::client::endpoint::SharedEndpoint::from_graph(
+            crate::hc::machines::MachineGraph::from_reply(
+                crate::hc::CoreInfo {
+                    id: "registry".into(),
+                    name: "local".into(),
+                },
+                serde_json::json!({"machines":[{"id":"owner","name":"sleeper","target":"ssh-remote",
+                    "session":null,"host":"host","version":"0.1.23","state":machine_state}]}),
+            )
+            .unwrap(),
+        )
+    };
+    let frame_text = |state: &mut ClientShellState| {
+        let frame = state.compose(100, 28).expect("frame");
+        frame
+            .cells
+            .chunks(frame.width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let sources = catalog("connected");
+    let shared = ClientEndpointId::Hc(sources[0].key.clone());
+    state.set_shared_endpoint_catalog(&sources);
+    // The link is to this host's presentation server, which always answers.
+    state.set_endpoint_status(&shared, ClientEndpointStatus::Online);
+    let endpoint = |state: &ClientShellState| {
+        state
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.endpoint_id == shared)
+            .expect("shared endpoint")
+            .clone()
+    };
+    assert!(endpoint(&state).shows_current());
+    assert!(!frame_text(&mut state).contains("! offline"));
+
+    // hc loses the machine, or reports a state this build does not know:
+    // the link stays up, but the header no longer reads online.
+    for machine_state in ["unreachable", "future_state"] {
+        state.set_shared_endpoint_catalog(&catalog(machine_state));
+        let current = endpoint(&state);
+        assert_eq!(current.status, ClientEndpointStatus::Online);
+        assert!(!current.shows_current());
+        assert_eq!(current.badge_status(), ClientEndpointStatus::Attention);
+        let text = frame_text(&mut state);
+        assert!(text.contains("! offline"), "frame: {text}");
+    }
+
+    // A presentation server started after the machine went away cannot take
+    // the link, so it retries: that too reads offline, not reconnecting.
+    state.set_endpoint_status(&shared, ClientEndpointStatus::Reconnecting);
+    assert_eq!(
+        endpoint(&state).badge_status(),
+        ClientEndpointStatus::Attention
+    );
+    let text = frame_text(&mut state);
+    assert!(text.contains("! offline"), "frame: {text}");
+    assert!(!text.contains("reconnecting"), "frame: {text}");
+    state.set_endpoint_status(&shared, ClientEndpointStatus::Online);
+
+    // Back in reach: green again, with no reconnect needed.
+    state.set_shared_endpoint_catalog(&catalog("connected"));
+    assert!(endpoint(&state).shows_current());
+    assert_eq!(
+        endpoint(&state).badge_status(),
+        ClientEndpointStatus::Online
+    );
+}

@@ -29,6 +29,41 @@ pub(crate) struct ClientShellEndpoint {
         Option<Box<crate::protocol::session_terminal::SessionTerminalUpdate>>,
     /// The endpoint sends files dropped on its panes to their machine.
     pub(crate) file_drop_supported: bool,
+    /// hc reports the shared machine behind this endpoint as not connected.
+    /// The endpoint's own link is to a presentation server on this host, so
+    /// it stays online and keeps showing the machine's last known state.
+    pub(crate) source_unreachable: bool,
+}
+
+impl ClientShellEndpoint {
+    /// Online, and what it shows is current: a shared machine hc cannot
+    /// reach still answers through its local presentation server.
+    pub(super) fn shows_current(&self) -> bool {
+        self.status == ClientEndpointStatus::Online && !self.source_unreachable
+    }
+
+    /// hc cannot reach the machine, and nothing more specific is wrong with
+    /// the link: online through its presentation server, or retrying one
+    /// that cannot start without the machine.
+    pub(super) fn source_offline(&self) -> bool {
+        self.source_unreachable
+            && matches!(
+                self.status,
+                ClientEndpointStatus::Online
+                    | ClientEndpointStatus::Connecting
+                    | ClientEndpointStatus::Reconnecting
+            )
+    }
+
+    /// The status badge: a machine hc cannot reach reads as needing
+    /// attention rather than green or retrying.
+    pub(super) fn badge_status(&self) -> ClientEndpointStatus {
+        if self.source_offline() {
+            ClientEndpointStatus::Attention
+        } else {
+            self.status
+        }
+    }
 }
 
 pub(super) struct MachineHit {
@@ -100,6 +135,8 @@ impl ClientShellState {
                     .is_some_and(|endpoint| endpoint.session_terminal_supported),
                 session_terminal: previous.and_then(|endpoint| endpoint.session_terminal.clone()),
                 file_drop_supported: previous.is_some_and(|endpoint| endpoint.file_drop_supported),
+                // An SSH link reaches the machine itself, so its status says it all.
+                source_unreachable: false,
             });
         }
 
@@ -134,17 +171,21 @@ impl ClientShellState {
             });
         for source in sources {
             let id = ClientEndpointId::Hc(source.key.clone());
+            // Unknown future states are not treated as connected.
+            let unreachable = source.machine.state != "connected";
             if let Some(endpoint) = self
                 .endpoints
                 .iter_mut()
                 .find(|endpoint| endpoint.endpoint_id == id)
             {
                 endpoint.label = source.machine.name.clone();
+                endpoint.source_unreachable = unreachable;
             } else {
                 let mut endpoint = local_endpoint();
                 endpoint.endpoint_id = id;
                 endpoint.label = source.machine.name.clone();
                 endpoint.status = ClientEndpointStatus::Connecting;
+                endpoint.source_unreachable = unreachable;
                 self.endpoints.push(endpoint);
             }
         }
@@ -865,5 +906,6 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         session_terminal_supported: false,
         session_terminal: None,
         file_drop_supported: false,
+        source_unreachable: false,
     }
 }
