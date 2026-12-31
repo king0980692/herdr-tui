@@ -36,7 +36,7 @@ default-members = [".", "crates/ghostty-vt", "crates/project-tree"]
 
 [dependencies]
 # The files dock's sidebar (herdr-tui only, `files-dock`).
-herdr-sidebar = { git = "https://github.com/king0980692/herdr-sidebar", rev = "2bde4f8c96ccac5022fdea54e279adf8268f3ea7", optional = true }
+herdr-sidebar = { git = "https://github.com/king0980692/herdr-sidebar", rev = "bb941ec9deea355b7c8a419350a2ff0d46fdb98c", optional = true }
 ghostty-vt = { path = "crates/ghostty-vt" }
 # The Projects sidebar's tree over hc's live terminals.
 project-tree = { path = "crates/project-tree" }
